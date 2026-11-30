@@ -138,7 +138,7 @@ Run-based layouts (6–10) continue across row breaks. With `fill_patterns` acti
 
 ## Shared GH block: view
 
-[viewtools.py](src/cdf/viewtools.py) saves and restores the camera and exports the visible scene as a PNG. The block can be used independently of any assignment.
+[view_tools.py](src/cdf/view_tools.py) saves and restores the camera and exports the visible scene as a PNG. The block can be used independently of any assignment.
 
 | Input | Meaning |
 | --- | --- |

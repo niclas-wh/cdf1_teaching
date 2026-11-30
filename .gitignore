@@ -112,3 +112,7 @@ view.json
 
 # Ordner mit vorangehendem _
 _*/
+
+# Rhino files
+
+*.3dm*

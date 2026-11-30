@@ -69,7 +69,7 @@ def _child_index(doc, parent_id, name, root):
     return candidates[0] if candidates else -1
 
 
-def ensure_layers(doc=None, *, palette=None, root=ROOT):
+def ensure_layers(doc=None, *, palette=None, root=ROOT, textures=None, transparencies=None):
     """Create/update managed layers and materials, reusing older display names.
 
     A tagged composition root and uniquely numbered child layers are renamed in
@@ -115,7 +115,9 @@ def ensure_layers(doc=None, *, palette=None, root=ROOT):
         material.SpecularColor = Color.FromArgb(specular, specular, specular)
         material.Shine = shine
         material.Reflectivity = reflection
-        material.Transparency = 0.0
+        material.Transparency = (transparencies or {}).get(key, 0.0)
+        if textures and key in textures and not material.SetBitmapTexture(str(textures[key])):
+            raise RuntimeError("Could not set bitmap texture: " + name)
         if not material.CommitChanges():
             raise RuntimeError("Could not save material: " + name)
         if index < 0:
@@ -145,7 +147,7 @@ def _fingerprint(groups, palette, root):
 
 
 def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette=None, root=ROOT,
-                   plot_weights=None):
+                   plot_weights=None, textures=None, transparencies=None, shadowless=()):
     """Synchronize only owned objects, never every object on a layer.
 
     Identical geometry and palette inputs preserve manual edits and deletions.
@@ -155,7 +157,9 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
     surviving module reloads and saving/reopening a 3dm file.
     Optional plot_weights maps each group to a positive print width in mm;
     these widths are written to object attributes and included in cache state.
-    Omitting widths preserves the existing Assignment 1 fingerprint.
+    Optional transparencies maps palette keys to material transparency (0–1)
+    and is included in the fingerprint. Groups in shadowless neither cast nor
+    receive shadows. Omitting styling options preserves the original fingerprint.
     """
     doc = _document(doc)
     palette = _palette(palette)
@@ -177,6 +181,30 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
         if any(not math.isfinite(value) or value <= 0 for value in plot_weights.values()):
             raise ValueError("Plot weights must be positive finite millimeter values.")
         signature = hashlib.sha256((signature + repr(sorted(plot_weights.items()))).encode("utf-8")).hexdigest()
+    if transparencies:
+        if not set(transparencies) <= set(palette) or any(
+            not 0 <= value <= 1 for value in transparencies.values()
+        ):
+            raise ValueError("Transparency must be between zero and one for a palette group.")
+        signature = hashlib.sha256(
+            (signature + repr(sorted(transparencies.items()))).encode("utf-8")
+        ).hexdigest()
+    shadowless = frozenset(shadowless)
+    if not shadowless <= set(palette):
+        raise ValueError("Shadow settings must reference palette groups.")
+    if shadowless:
+        signature = hashlib.sha256(
+            (signature + repr(sorted(shadowless))).encode("utf-8")
+        ).hexdigest()
+    if textures:
+        digest = hashlib.sha256(signature.encode("ascii"))
+        for key, path in sorted(textures.items()):
+            if key not in palette:
+                raise ValueError("Texture groups must exist in the palette.")
+            digest.update(repr((key, str(path))).encode("utf-8"))
+            with open(path, "rb") as bitmap:
+                digest.update(hashlib.sha256(bitmap.read()).digest())
+        signature = digest.hexdigest()
     owner_id = cache_id if root == ROOT else root + ":" + cache_id
     owned = [obj for obj in doc.Objects.GetObjectList(Rhino.DocObjects.ObjectType.AnyObject)
              if obj.Attributes.GetUserString(OWNER_KEY) == owner_id]
@@ -188,11 +216,15 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
     added = []
     deleted = []
     try:
-        indices = ensure_layers(doc, palette=palette, root=root)
+        indices = ensure_layers(doc, palette=palette, root=root, textures=textures,
+                                transparencies=transparencies)
         for key in palette:
             for number, shape in enumerate(groups[key], 1):
                 attributes = Rhino.DocObjects.ObjectAttributes()
                 attributes.LayerIndex = indices[key]
+                if key in shadowless:
+                    attributes.CastsShadows = False
+                    attributes.ReceivesShadows = False
                 if plot_weights is not None:
                     attributes.PlotWeightSource = Rhino.DocObjects.ObjectPlotWeightSource.PlotWeightFromObject
                     attributes.PlotWeight = plot_weights[key]
