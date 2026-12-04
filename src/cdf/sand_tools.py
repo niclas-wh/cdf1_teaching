@@ -1,7 +1,6 @@
 """RhinoCommon geometry and height-field computations for sand experiments (Rhino 7+).
 
-This module consolidates the functionality previously split across _sand_boxes.py,
-_sand_field.py, and _sand_solids.py. It provides:
+Provides:
 - Box and separator geometry creation
 - Opening layout and cutting logic
 - Height-field modeling for sand distribution
@@ -19,13 +18,11 @@ import Rhino.Geometry as rg
 from System import Array, Guid
 
 
-# Constants
-_MAX_SOURCES = 32
 _MAX_SLOT_SEGMENTS = 512
 
 
 # =============================================================================
-# Box and Opening Geometry (from _sand_boxes.py)
+# Box and Opening Geometry
 # =============================================================================
 
 class _GeometryError(RuntimeError):
@@ -50,7 +47,6 @@ def _control(value):
 
 
 def _point(x, y, z=0.0):
-    """Create a Point3d."""
     return rg.Point3d(x, y, z)
 
 
@@ -125,19 +121,57 @@ def _layout_points(layout, param_1, param_2, rng, a, b, radius, tol):
     raise ValueError("Unknown layout: {!r}".format(layout))
 
 
+def _find_geometry(guid, doc=None):
+    """Geometry of a Guid from the Rhino document or the Grasshopper ghdoc."""
+    docs = [doc, Rhino.RhinoDoc.ActiveDoc]
+    try:
+        import scriptcontext
+        docs.append(scriptcontext.doc)
+    except ImportError:
+        pass
+    for source in docs:
+        objects = getattr(source, "Objects", None)
+        if objects is None:
+            continue
+        # The Grasshopper document proxy (ghdoc) offers FindGeometry.
+        find_geometry = getattr(objects, "FindGeometry", None)
+        if find_geometry is not None:
+            geometry = find_geometry(guid)
+            if geometry is not None:
+                return geometry
+        find_id = getattr(objects, "FindId", None)
+        if find_id is not None:
+            obj = find_id(guid)
+            if obj is not None:
+                return obj.Geometry
+    try:
+        import rhinoscriptsyntax as rs
+        geometry = rs.coercegeometry(guid)
+    except Exception:
+        geometry = None
+    if geometry is None:
+        raise ValueError("cut_geo verweist auf ein nicht gefundenes Rhino-Objekt.")
+    return geometry
+
+
 def _custom_items(value, doc=None):
     """Flatten common collections and unwrap Rhino objects / Grasshopper goo."""
     if value is None:
         return
     if isinstance(value, (rg.Point3d, rg.Curve)):
         yield value
+    elif isinstance(value, rg.Line):
+        yield rg.LineCurve(value)
+    elif isinstance(value, (rg.Circle, rg.Arc)):
+        yield rg.ArcCurve(value)
+    elif isinstance(value, rg.Polyline):
+        yield rg.PolylineCurve(value)
+    elif isinstance(value, (rg.Rectangle3d, rg.Ellipse)):
+        yield value.ToNurbsCurve()
     elif isinstance(value, rg.Point):
         yield value.Location
     elif isinstance(value, Guid):
-        obj = doc.Objects.FindId(value) if doc is not None else None
-        if obj is None:
-            raise ValueError("cut_geo verweist auf ein nicht gefundenes Rhino-Objekt.")
-        yield from _custom_items(obj.Geometry, doc)
+        yield from _custom_items(_find_geometry(value, doc), doc)
     elif hasattr(value, "ScriptVariable"):
         unwrapped = value.ScriptVariable()
         if unwrapped is None or unwrapped is value or type(unwrapped) is type(value):
@@ -195,7 +229,7 @@ def _portions(curve, boundary, a, b, tol):
         else:
             runs.append((lo, hi))
     if curve.IsClosed and len(runs) > 1 and runs[0][0] == start and runs[-1][1] == end:
-        # Trim with a decreasing interval to keep a single run across the seam.
+        # Merge the first and last run across the seam of a closed curve.
         runs = [(runs[-1][0], runs[0][1])] + runs[1:-1]
     for lo, hi in runs:
         piece = curve if lo == start and hi == end else curve.Trim(lo, hi)
@@ -270,7 +304,7 @@ def _slot(curve, radius, tol, budget):
     if not ok:
         raise RuntimeError("Could not get custom centerline segments")
     if polyline.Count - 1 > budget:
-        raise ValueError("Custom slots exceed the {}-segment budget".format(_MAX_SLOT_SEGMENTS))
+        raise ValueError("Eine Kurve in cut_geo hat mehr als {} Segmente.".format(_MAX_SLOT_SEGMENTS))
     capsules = []
     start = polyline[0]
     points = [start]
@@ -327,6 +361,34 @@ def _sources(pieces, total_area, a, b):
     return sources
 
 
+def _as_circle(curve, tol):
+    """Return the circle of a closed, circular XY curve, else None."""
+    if not curve.IsClosed:
+        return None
+    ok, circle = curve.TryGetCircle(tol)
+    if not ok or not circle.IsValid or circle.Radius <= 2 * tol:
+        return None
+    if abs(abs(circle.Normal.Z) - 1) > 1e-6:
+        return None
+    return circle
+
+
+def _circle_region(circle, plate, a, b, tol):
+    """Planar disk of a circle, clipped to the plate; [] if outside."""
+    region = _planar(circle.ToNurbsCurve(), tol)
+    bounds = region[0].GetBoundingBox(True)
+    if _inside(bounds.Min, a, b) and _inside(bounds.Max, a, b):
+        return region
+    if (bounds.Min.X >= a or bounds.Max.X <= -a
+            or bounds.Min.Y >= b or bounds.Max.Y <= -b):
+        return []
+    result = rg.Brep.CreatePlanarIntersection(plate, region[0], rg.Plane.WorldXY, tol)
+    parts = [part for part in (result or []) if part is not None]
+    if any(not part.IsValid for part in parts):
+        raise RuntimeError("RhinoCommon could not clip a circular opening to the separator")
+    return parts
+
+
 def _openings_xy(layout, param_1, param_2, cut_geo, hole_size, seed,
              length, width, height, diameter, tolerance):
     """Return ([(x, y, radius), ...], [outline curves], [separator Breps]).
@@ -339,10 +401,12 @@ def _openings_xy(layout, param_1, param_2, cut_geo, hole_size, seed,
     reserve clearance for the nominal diameter.
 
     Custom apertures are added to the layout; none disables layout holes.
+    Closed circles in cut_geo are cut as drawn: diameter and hole_size do not
+    change them, and they also work with diameter=0.
     Slots are rounded strokes of tessellated in-footprint centerline runs,
     clipped again at the plate edge. A slot is a single continuous source
-    per clipped centerline run. At most 32 sources; custom inputs over 32
-    pieces or 512 segments raise errors.
+    per clipped centerline run. Any number of points, curves and circles can
+    be combined; a single curve may have at most 512 segments.
     """
     tol = _positive(tolerance, "tolerance")
     a = _positive(length, "length", tol) / 2
@@ -359,18 +423,33 @@ def _openings_xy(layout, param_1, param_2, cut_geo, hole_size, seed,
     size_rng = random.Random(seed ^ 0xA5A5A5A5)
     corners = _corners(a, b, 0)
     plate = _face(corners, tol)
-    if not radius:
-        return [], [], [plate]
     custom = list(_custom_items(cut_geo))
+    circles = [item for item in custom
+               if isinstance(item, rg.Curve) and _as_circle(item, tol) is not None]
+    if not radius and not circles:
+        return [], [], [plate]
     items = list(custom)
-    if layout != "none":
+    if layout != "none" and radius:
         items.extend(_layout_points(layout, param_1, param_2, placement_rng, a, b, radius, tol))
     boundary = None
     if any(isinstance(item, rg.Curve) for item in custom):
         boundary = rg.Rectangle3d(rg.Plane.WorldXY, corners[0], corners[2]).ToNurbsCurve()
     cutters, pieces = [], []
-    budget = _MAX_SLOT_SEGMENTS
     for item in items:
+        circle = _as_circle(item, tol) if isinstance(item, rg.Curve) else None
+        if circle is not None:
+            # Circles are used as drawn, independent of diameter / hole_size.
+            regions = _circle_region(circle, plate, a, b, tol)
+            if not regions:
+                continue
+            area = _area(regions)
+            if not math.isfinite(area) or area <= 0:
+                raise RuntimeError("Opening area is not positive and finite")
+            cutters.extend(regions)
+            pieces.append((_point(circle.Center.X, circle.Center.Y), area, circle.Radius, ()))
+            continue
+        if not radius:
+            continue
         if isinstance(item, rg.Curve):
             candidates = _portions(item, boundary, a, b, tol)
         elif _inside(item, a, b) and abs(item.Z) <= tol:
@@ -382,11 +461,8 @@ def _openings_xy(layout, param_1, param_2, cut_geo, hole_size, seed,
             if cut_radius is None:
                 cut_radius = (size_rng.uniform(max(radius * 0.5, min(radius, 1.01 * tol)), radius)
                               if random_size else radius)
-            if len(pieces) == _MAX_SOURCES:
-                raise ValueError("Too many custom opening pieces (maximum {})".format(_MAX_SOURCES))
             if isinstance(piece, rg.Curve):
-                regions, used, path = _slot(piece, cut_radius, tol, budget)
-                budget -= used
+                regions, _, path = _slot(piece, cut_radius, tol, _MAX_SLOT_SEGMENTS)
             else:
                 regions = _planar(_disk(piece, cut_radius), tol)
                 path = ()
@@ -463,7 +539,7 @@ def openings(layout, param_1, param_2, cut_geo, hole_size, seed,
 
 
 # =============================================================================
-# Height Field Modeling (from _sand_field.py)
+# Height Field Modeling
 # =============================================================================
 
 def lattice(length, width, sources, mesh=0):
@@ -603,7 +679,7 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         height: Z-distance between separator and fill plane
         slope: Tangent of the repose angle (tan(angle))
         volume: Initial sand volume in the upper chamber
-        time: Drain time parameter (nonnegative)
+        time: Normalized drain time, 0 (all sand above) to 1 (fully drained)
         sources: List of source tuples (x, y, radius, [path], [flow_radius])
         mesh_size: Mesh resolution parameter (0-10)
         crater: Crater strength parameter (0-10)
@@ -628,9 +704,10 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
             profiles.update(peaks=(), lower_peaks=(), rims=(), crowns=())
         return xs, ys, lower, [fill] * len(weights), 0.0
 
-    root_time = time ** (1 / 3)
-    peaks = [stop if root_time >= stop / speed else root_time * speed
-             for stop, speed, *_ in kernels]
+    # Normalize time: 1 is the moment the slowest aperture has fully drained.
+    time = max(0.0, min(1.0, time))
+    root_time = time ** (1 / 3) * max(stop / speed for stop, speed, *_ in kernels)
+    peaks = [min(stop, root_time * speed) for stop, speed, *_ in kernels]
     cut = [0.0] * len(weights)
     for peak, (_, _, _, _, upper, _, _) in zip(peaks, kernels):
         for i, relief in upper:
@@ -720,7 +797,7 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
 
 
 # =============================================================================
-# Analytic Sand Solids (from _sand_solids.py)
+# Analytic Sand Solids
 # =============================================================================
 
 def _solids(result, operation):
@@ -806,11 +883,15 @@ def _mouth_spans(top, peak, slope, crown, margin, tolerance):
     radius = min(crown / slope ** 2, 0.9 * max(0, peak - crown / 2) / drop_per_radius)
     if radius <= tolerance or radius * drop_per_radius <= tolerance:
         return _rounded_spans(top - peak, 1, peak + margin, slope, crown, 0.0)
-    sharp = (peak + crown / 2) / slope
-    arc = _mouth_arc(top, slope, sharp, radius)
+    # Lift the lip slightly above the fill plane so the arc crosses it at
+    # angle / 3 instead of touching it: a tangent circle on the top face makes
+    # the Boolean fail once it reaches a wall or a neighbouring funnel.
+    lift = radius * (1 - math.cos(math.atan(slope) / 3))
+    sharp = (peak + crown / 2 + lift) / slope
+    arc = _mouth_arc(top + lift, slope, sharp, radius)
     spans = _rounded_spans(top - peak, 1, arc[1][1] - (top - peak), slope, crown, 0.0)
     spans[-1] = (*spans[-1][:-1], arc[1])
-    return [*spans, arc, (arc[-1], (arc[-1][0], top + margin))]
+    return [*spans, arc, (arc[-1], (arc[-1][0], top + lift + margin))]
 
 
 def _box(length, width, bottom, top):
@@ -886,14 +967,18 @@ def slot_profiles(sources, height, slope, fill, time, rounding):
     
     Returns a dict with peaks, lower_peaks, rims, and crowns.
     """
-    peaks, crowns = [], []
+    stops, speeds, crowns = [], [], []
     for source in sources:
         radius = source[2]
         flow = source[4] if len(source) > 3 else radius
         crown = min(0.03 * fill, 0.20 * radius * slope) * (rounding / 3)
-        stop = fill + slope * radius - crown / 2
-        peaks.append(min(stop, (3 * slope ** 2 * flow ** 2 * math.sqrt(height) * time) ** (1 / 3)))
+        stops.append(fill + slope * radius - crown / 2)
+        speeds.append((3 * slope ** 2 * flow ** 2 * math.sqrt(height)) ** (1 / 3))
         crowns.append(crown)
+    # Normalized time: 1 is the moment the slowest aperture has fully drained.
+    end = max((stop / speed for stop, speed in zip(stops, speeds)), default=0.0)
+    root_time = max(0.0, min(1.0, time)) ** (1 / 3) * end
+    peaks = [min(stop, root_time * speed) for stop, speed in zip(stops, speeds)]
     return dict(peaks=peaks, lower_peaks=peaks, rims=(), crowns=crowns)
 
 

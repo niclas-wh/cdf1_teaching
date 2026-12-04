@@ -101,18 +101,15 @@ ENV/
 # mypy
 .mypy_cache/
 
-# Visual Studio Code
-.vscode/
-
-# Github
-.github/
-
-# View file
-view.json
-
-# Ordner mit vorangehendem _
+# .* and _* folders
+.*/
 _*/
 
-# Rhino files
+# images in main folder
+/*.png
 
+# view file
+view.json
+
+# all Rhino files
 *.3dm*

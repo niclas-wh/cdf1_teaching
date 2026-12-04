@@ -1,42 +1,41 @@
-"""Sandhaufen für Rhino 8 / Grasshopper Python 3.
+"""Sand pile experiment for Rhino 8 / Grasshopper Python 3.
 
-Im Grasshopper-Python-3-Block (``cut_geo``: List Access, optional)::
+In a Grasshopper Python 3 component (``cut_geo``: List Access, optional)::
 
     from cdf import assignment_03 as sand
     ids, transferred = sand.experiment(
         layout, param_1, param_2, cut_geo, hole_size, seed, length, width,
         height, wall_height, angle, time, diameter, volume,
         mesh=mesh, mesh_size=mesh_size, crater=crater, rounding=rounding,
+        wall_color=wall_color, floor_color=floor_color, sand_color=sand_color,
         cache_id=str(ghenv.Component.InstanceGuid),
     )
     ghenv.Component.Hidden = True
 
-Der untere Boden liegt bei z=0, die Lochplatte bei z=height. Eigene
-Ausschnitte innerhalb von 0,1 m um die Lochplatte oder Welt-XY werden
-senkrecht auf die Schnittebene projiziert.
-Für transparente Wände den Rhino-Anzeigemodus „Gerendert“ verwenden.
-``mesh`` wählt zwischen Vorschau-Meshes (True) und Volumenkörpern (False).
-``layout="none"`` deaktiviert Layout-Löcher. ``cut_geo`` ergänzt jedes Layout.
-Im Brep-Modus entstehen die Sandkörper als geschlossene Breps. Bei
-Spline-Ausschnitten werden beide Kammern als glatte, einwertige NURBS-
-Höhenflächen über dem Höhenfeld aufgebaut und an der jeweiligen
-Bodenebene beschnitten; oben ist das Relief negativ (Trichter unter der
-Füllebene), analog zum unteren Sand nur mit umgekehrtem Vorzeichen. Die
-Flächen nähern das Höhenfeld an; sie enthalten keine Mesh-Facetten und
-keine selbstüberschneidenden Schnitt-Lofts.
-``mesh_size`` steuert auch die Dichte des Kontrollnetzes dieser Breps.
-``rounding`` (0–10, Standard 3) steuert die oberen Trichterspitzen und bei
-``crater=0`` die unteren Haufenspitzen. Im Brep-Modus steuert es zusätzlich
-die Trichtermündungen. Die unteren Haufenfüße bleiben scharf.
-``mesh_size`` (0–10) erhöht die Mesh-Auflösung von 64 auf 256 Grundintervalle
-entlang der längeren Seite. ``crater`` (0–10) steuert die unteren Mulden;
-bei 0 sind die Spitzen leicht abgerundet.
-``geometry`` und ``cache`` bleiben für den einzelnen Sandhaufen verfügbar.
+The lower floor is at z=0, the perforated plate at z=height. Custom cuts
+within 0.1 m of the plate or World XY are projected onto the cutting plane.
+Use the "Rendered" display mode for transparent walls.
 
-``angle`` ist der Böschungswinkel zur Horizontalen in Grad. ``diameter``
-und ``height`` sind in Modelleinheiten, ``volume`` in Kubik-Modelleinheiten.
-``diameter`` verbreitert die Mulde, ohne ihre Tiefe unter dem oberen Kreis
-zu ändern. Zusätzliche Fallhöhe verbreitert und vertieft die Mulde.
+``mesh`` switches between preview meshes (True) and solids (False).
+``layout="none"`` disables layout holes; ``cut_geo`` supplements any layout.
+Closed circles in ``cut_geo`` are cut exactly as drawn, ignoring ``diameter``
+and ``hole_size``; other curves become slots and points become holes.
+``wall_color``, ``floor_color`` and ``sand_color`` (e.g. Colour Swatches,
+optional) set the layer and material colour of walls, floors and sand.
+In Brep mode with spline cuts, both chambers are smooth single-valued NURBS
+height surfaces trimmed at their floor; the upper relief is negative
+(funnels below the fill plane).
+``mesh_size`` (0-10) raises the resolution from 64 to 256 base intervals
+along the longer side and also sets the control net density of these Breps.
+``crater`` (0-10) controls the lower craters; at 0 the peaks are slightly
+rounded. ``rounding`` (0-10, default 3) controls the upper funnel tips, the
+lower peaks at ``crater=0`` and, in Brep mode, the funnel mouths.
+``geometry`` and ``cache`` remain available for a single sand pile.
+
+``angle`` is the angle of repose to the horizontal in degrees. ``diameter``
+and ``height`` are in model units, ``volume`` in cubic model units.
+``diameter`` widens the crater without changing its depth below the upper
+circle. Additional fall height widens and deepens the crater.
 """
 
 import math
@@ -53,6 +52,32 @@ def _number(value, name):
     return value
 
 
+def _color(value, name, default):
+    """Return an (r, g, b) tuple from a colour, Grasshopper goo or tuple."""
+    if value is None:
+        return default
+    value = getattr(value, "Value", value)
+    if value is None:
+        return default
+    if all(hasattr(value, key) for key in ("R", "G", "B")):
+        if getattr(value, "IsEmpty", False):
+            return default
+        rgb = (value.R, value.G, value.B)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        rgb = tuple(int(part) for part in text.replace(";", ",").split(","))
+    else:
+        rgb = tuple(value)
+    if len(rgb) == 4:
+        rgb = rgb[1:]
+    rgb = tuple(int(c) for c in rgb)
+    if len(rgb) != 3 or not all(0 <= c <= 255 for c in rgb):
+        raise ValueError(f"{name} muss eine Farbe (z. B. Colour Swatch) sein.")
+    return rgb
+
+
 def _circle(radius, z):
     return rg.Circle(rg.Point3d(0, 0, z), radius).ToNurbsCurve()
 
@@ -66,7 +91,7 @@ def _crater_pile(radius, rim_radius, depth, slope, tolerance):
     if loft is None or len(loft) != 1:
         raise RuntimeError("Der Kegelstumpf konnte nicht erzeugt werden.")
 
-    # Die Bézier-Griffe ergeben dz/dr = 0 an der Achse und -slope am Rand.
+    # Bezier handles give dz/dr = 0 at the axis and -slope at the rim.
     step = rim_radius / 3
     center_z = rim_z - depth
     controls = Array[rg.Point3d]([
@@ -91,7 +116,7 @@ def _crater_pile(radius, rim_radius, depth, slope, tolerance):
 
 
 def geometry(diameter, height, angle, volume):
-    """Gibt (Lochkreis bzw. Punkt bei diameter=0, geschlossener Sand-Brep) zurück."""
+    """Return (hole circle, or point if diameter=0, closed sand Brep)."""
     diameter = _number(diameter, "diameter")
     height = _number(height, "height")
     angle = _number(angle, "angle")
@@ -109,7 +134,8 @@ def geometry(diameter, height, angle, volume):
 
     fall = max(0, (height - cone_height) / height) if height else 0.0
     fall_radius = 0.5 * cone_radius * fall
-    # Weiche Obergrenze: Auch bei großem Loch bleibt die Mulde über dem Boden.
+    
+    # Soft upper bound: the crater stays above the floor even for large holes.
     room = 0.65 * cone_radius - fall_radius
     rim_radius = fall_radius + room * (hole_radius / (room + hole_radius))
     if rim_radius == 0:
@@ -118,7 +144,8 @@ def geometry(diameter, height, angle, volume):
         pile = rg.Cone(plane, cone_height, cone_radius).ToBrep(True)
     else:
         depth = cone_height * (0.05 + 0.20 * fall)
-        # Das Integral des Rotationsprofils liefert das fehlende Kegelvolumen / pi.
+
+        # Integral of the revolved profile gives the missing cone volume / pi.
         deficit = 7 / 30 * slope * rim_radius ** 3 + 3 / 10 * depth * rim_radius ** 2
         radius = (cone_radius ** 3 + 3 * deficit / slope) ** (1 / 3)
         pile = _crater_pile(radius, rim_radius, depth, slope, tolerance)
@@ -131,7 +158,7 @@ def geometry(diameter, height, angle, volume):
 
 
 def cache(diameter, height, angle, volume, *, cache_id="assignment03", doc=None, force=False):
-    """Synchronisiert Loch und Sandhaufen mit den Ebenen im Rhino-Dokument."""
+    """Sync the hole and sand pile with the layers in the Rhino document."""
     from . import layer
 
     doc = layer._document(doc)
@@ -203,20 +230,26 @@ def _smooth_solid(xs, ys, values, z, limit, tolerance):
     needs_trim = low <= tolerance
     margin = 8 * tolerance if needs_trim else 0.0
     base = z - 2 * margin
-    # A non-rational control net stays inside its height bounds and cannot
-    # fold back in XY. Lower dry controls below the floor for a clean trim.
-    # CreateFromPoints expects the flat grid u-fastest: index i + j * len(xs).
-    nx = len(xs)
-    points = Array[rg.Point3d]([
-        rg.Point3d(x, y, z + value - margin * (1 - value / fill))
-        for j, y in enumerate(ys)
-        for i, x in enumerate(xs)
-        for value in (values[i + j * nx],)
-    ])
+    # A non-rational net stays within its height bounds and cannot fold in XY.
+    # Dry controls are lowered below the floor for a clean trim.
+    nx, ny = len(xs), len(ys)
+
+    def control(i, j):
+        value = values[i + j * nx]
+        return rg.Point3d(xs[i], ys[j], z + value - margin * (1 - value / fill))
+
+    # CreateFromPoints only supplies clamped knots; its point order is ambiguous
+    # for non-square grids, so every control point is set by (u, v) below.
+    points = Array[rg.Point3d]([control(i, j) for i in range(nx) for j in range(ny)])
     surface = rg.NurbsSurface.CreateFromPoints(
-        points, nx, len(ys), min(3, nx - 1), min(3, len(ys) - 1),
+        points, nx, ny, min(3, nx - 1), min(3, ny - 1),
     )
-    if surface is None or not surface.IsValid:
+    if surface is None or surface.Points.CountU != nx or surface.Points.CountV != ny:
+        raise RuntimeError("Die glatte obere Sandfläche konnte nicht erzeugt werden.")
+    for i in range(nx):
+        for j in range(ny):
+            surface.Points.SetPoint(i, j, control(i, j))
+    if not surface.IsValid:
         raise RuntimeError("Die glatte obere Sandfläche konnte nicht erzeugt werden.")
     top = surface.ToBrep()
     faces = [top]
@@ -257,12 +290,11 @@ def _smooth_solid(xs, ys, values, z, limit, tolerance):
 
 
 def _smooth_upper(xs, ys, values, z, limit, tolerance):
-    """Glatte obere Sandhülle als geschlossenes Brep (negatives Relief).
+    """Smooth upper sand shell as a closed Brep (negative relief).
 
-    ``values`` ist die Restschichtdicke über der Trennebene ``z``: Die
-    Fläche fällt an den Ausschnitten bis auf ``z`` ab (Trichter unter der
-    Füllebene) und wird dort verschlossen — analog zum unteren Sandkörper,
-    nur mit umgekehrtem Vorzeichen des Reliefs.
+    ``values`` is the remaining thickness above the separator ``z``. The
+    surface drops to ``z`` at the cuts (funnels below the fill plane) and is
+    closed there, like the lower sand with the relief sign reversed.
     """
     return _smooth_solid(xs, ys, values, z, limit, tolerance)
 
@@ -270,12 +302,16 @@ def _smooth_upper(xs, ys, values, z, limit, tolerance):
 def experiment(layout, param_1, param_2, cut_geo, hole_size, seed, length, width,
                height, wall_height, angle, time, diameter, volume, *,
                mesh=True, mesh_size=0, crater=10, rounding=3,
+               wall_color=None, floor_color=None, sand_color=None,
                cache_id="assignment03", doc=None, force=False):
     """Cache the two chambers and return (Rhino object IDs, transferred volume).
 
     The separator is at z=height, chambers run from z=0 to z=2*height.
-    Custom apertures supplement the layout. Time is a nonnegative model parameter,
-    not calibrated in seconds. Walls can be shorter than the sand envelope.
+    Custom apertures supplement the layout. ``time`` is normalized and clamped
+    to 0-1: at 0 all sand is in the upper chamber, at 1 it has fully drained.
+    Walls can be shorter than the sand envelope. ``wall_color``,
+    ``floor_color`` and ``sand_color`` set layer and material colours; empty
+    inputs keep the defaults.
     """
     from . import layer
     from .sand_tools import boxes, openings, buried_sand
@@ -296,6 +332,7 @@ def experiment(layout, param_1, param_2, cut_geo, hole_size, seed, length, width
         raise ValueError("Boxmaße müssen größer als die Rhino-Toleranz sein; 0 < angle < 90°.")
     if min(wall_height, time, diameter, volume) < 0 or volume > length * width * height:
         raise ValueError("Negative Werte sind nicht erlaubt; volume muss in die obere Box passen.")
+    time = max(0.0, min(1.0, time))
     param_1 = max(-1, min(1, _number(param_1, "param_1")))
     param_2 = max(-1, min(1, _number(param_2, "param_2")))
     seed = int(_number(seed, "seed"))
@@ -309,6 +346,10 @@ def experiment(layout, param_1, param_2, cut_geo, hole_size, seed, length, width
     mesh_size = max(0, min(10, _number(mesh_size, "mesh_size")))
     crater = max(0, min(10, _number(crater, "crater")))
     rounding = max(0, min(10, _number(rounding, "rounding")))
+    wall_color = _color(wall_color, "wall_color", (174, 193, 192))
+    floor_color = _color(floor_color, "floor_color", (132, 135, 132))
+    sand_color = _color(sand_color, "sand_color", (201, 169, 118))
+
     # Separate coincident render faces without changing the solved sand volumes.
     clearance = min(0.01 * min(length, width, height),
                     max(2 * tolerance, 1e-4 * max(length, width, height)))
@@ -334,12 +375,8 @@ def experiment(layout, param_1, param_2, cut_geo, hole_size, seed, length, width
                                   _sand_mesh(xs, ys, upper, height + clearance))
                        if m is not None]
     elif has_slots:
-        # Spline apertures cannot be cut analytically, so both chambers are
-        # built as smooth height-field Breps: a single-valued non-rational
-        # NURBS graph cannot fold or self-intersect, and capping at the
-        # chamber floor closes it into one solid. The upper field is the
-        # negative crater relief under the fill plane, mirroring the lower
-        # piles.
+        # Spline cuts cannot be cut analytically: build both chambers as smooth
+        # height-field Breps, which cannot fold or self-intersect.
         sand_shapes = [
             *_smooth_solid(xs, ys, lower, clearance, height, tolerance),
             *_smooth_upper(xs, ys, upper, height + clearance, fill, tolerance),
@@ -354,9 +391,9 @@ def experiment(layout, param_1, param_2, cut_geo, hole_size, seed, length, width
         )
     palette = {
         "hole": ("01_Loch", (0, 0, 0), 0, 0),
-        "sand": ("05_Sand_Matt", (201, 169, 118), 0, 0),
-        "floor": ("03_Boeden", (132, 135, 132), 20, 0),
-        "walls": ("04_Waende", (174, 193, 192), 70, 0.08),
+        "sand": ("05_Sand_Matt", sand_color, 0, 0),
+        "floor": ("03_Boeden", floor_color, 20, 0),
+        "walls": ("04_Waende", wall_color, 70, 0.08),
     }
     ids = layer.cache_geometry(
         {"hole": outlines, "sand": sand_shapes,
