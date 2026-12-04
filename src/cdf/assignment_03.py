@@ -1,17 +1,17 @@
 """Sand pile experiment for Rhino 8 / Grasshopper Python 3.
 
-In a Grasshopper Python 3 component (``cut_geo_N``: List Access, optional;
-further inputs ``cut_geo_2``, ``sand_color_2``, ... are optional)::
+In a Grasshopper Python 3 component (``cut_geos``: Tree Access, optional;
+``sand_heights``, ``sand_colors``: List Access; ``ghenv=ghenv`` sets these
+accesses automatically)::
 
     from cdf import assignment_03 as sand
-    ids, transferred, floor = sand.experiment(
-        layout, param_1, param_2, cut_geo_1, hole_size, seed, length, width,
-        height, wall_height, angle, time, diameter, volume,
+    sand.experiment(
+        layout, param_1, param_2, cut_geos, hole_size, seed, length, width,
+        height, wall_height, angle, time, diameter, sand_heights,
         mesh=mesh, mesh_size=mesh_size, crater=crater, rounding=rounding,
-        wall_color=wall_color, floor_color=floor_color, sand_color_1=sand_color_1,
+        wall_color=wall_color, floor_color=floor_color, sand_colors=sand_colors,
         steps=steps, step=step, distance=distance,
-        **sand.step_inputs(globals()),
-        cache_id=str(ghenv.Component.InstanceGuid),
+        cache_id=str(ghenv.Component.InstanceGuid), ghenv=ghenv,
     )
     ghenv.Component.Hidden = True
 
@@ -20,11 +20,15 @@ within 0.1 m of the plate or World XY are projected onto the cutting plane.
 Use the "Rendered" display mode for transparent walls.
 
 ``mesh`` switches between preview meshes (True) and solids (False).
-``layout="none"`` disables layout holes; ``cut_geo_N`` supplements any layout.
-Closed circles in ``cut_geo_N`` are cut exactly as drawn, ignoring ``diameter``
-and ``hole_size``; other curves become slots and points become holes.
-``wall_color``, ``floor_color`` and ``sand_color_N`` (e.g. Colour Swatches,
-optional) set the layer and material colour of walls, floors and sand.
+``layout="none"`` disables layout holes; ``cut_geos`` supplement any layout.
+Branch N of ``cut_geos`` holds the cuts of step N. Closed circles are cut
+exactly as drawn, ignoring ``diameter`` and ``hole_size``; other curves
+become slots and points become holes.
+``sand_heights`` lists the initial height of the sand block in the upper box
+per step (a shorter list repeats its last height).
+``wall_color``, ``floor_color`` and ``sand_colors`` (one colour per step,
+e.g. Colour Swatches, optional) set the layer and material colour of walls,
+floors and sand.
 ``steps`` upper boxes stand in a row along Y (spacing width + ``distance``);
 ``step`` selects the box above the lower box; ``step = steps + 1`` moves all
 upper boxes past it. Each step pours its own sand layer onto the layers of
@@ -36,23 +40,30 @@ height surfaces trimmed at their floor; the upper relief is negative
 (funnels below the fill plane).
 ``mesh_size`` (0-10) raises the resolution from 64 to 256 base intervals
 along the longer side and also sets the control net density of these Breps.
+Extra grid lines through hole centers and rim points are left out where a
+line already lies within ``sand_tools.LINE_GAP`` (10 %) of the cell width.
+Independent Breps are built in parallel threads (``PARALLEL_BREPS``).
 ``crater`` (0-10) controls the lower craters; at 0 the peaks are slightly
 rounded. ``rounding`` (0-10, default 3) controls the upper funnel tips, the
 lower peaks at ``crater=0`` and, in Brep mode, the funnel mouths.
 ``geometry`` and ``cache`` remain available for a single sand pile.
 
-``angle`` is the angle of repose to the horizontal in degrees. ``diameter``
-and ``height`` are in model units, ``volume`` in cubic model units.
+``angle`` is the angle of repose to the horizontal in degrees. ``diameter``,
+``height`` and ``sand_heights`` are in model units; ``volume`` of
+``geometry``/``cache`` is in cubic model units.
 ``diameter`` widens the crater without changing its depth below the upper
 circle. Additional fall height widens and deepens the crater.
 """
 
 import math
-import re
+import os
+from functools import partial
+from itertools import chain, compress, count, repeat
+from operator import add, floordiv, gt, mod
 
 import Rhino
 import Rhino.Geometry as rg
-from System import Array
+from System import Array, Guid
 
 
 def _number(value, name):
@@ -185,43 +196,200 @@ def cache(diameter, height, angle, volume, *, cache_id="assignment03", doc=None,
     )
 
 
+_BITS = bytes.maketrans(bytes((0, 1)), b"01")
+_FLAGS = bytes.maketrans(b"01", bytes((0, 1)))
+
+
+def _row_bits(values):
+    """Integer with bit i set where values[i] is truthy (has sand)."""
+    return int(bytes(map(bool, values))[::-1].translate(_BITS) or b"0", 2)
+
+
+def _flags(bits, count):
+    """Bytes of 0/1 for bits 0 .. count - 1 of an integer."""
+    return format(bits, "0{}b".format(count))[::-1].encode().translate(_FLAGS)
+
+
+def _set_bits(bits):
+    while bits:
+        low = bits & -bits
+        yield low.bit_length() - 1
+        bits ^= low
+
+
+def _mesh_lists(xs, ys, values, z, base=None):
+    """Vertices (flat x, y, z) and faces (flat a, b, c, d; d = c for a
+    triangle) of the closed sand mesh of thickness ``values`` on ``base``.
+
+    Every triangle of ``sand_tools.triangles`` with sand gets a top and a
+    bottom face; open edges get vertical side faces. Dry points (values <= 0)
+    use their bottom vertex on top as well. Rows are handled as bit masks
+    (bit i = cell i), so the work per grid point runs in C.
+    """
+    nx, ny, n = len(xs), len(ys), len(values)
+    cells = nx - 1
+    full = (1 << cells) - 1
+    # Cells with (i + j) odd in rows with j even / odd.
+    odd = [sum(1 << i for i in range(1 - p, cells, 2)) for p in (0, 1)]
+    # Corners of the triangles of a row in the order of triangles():
+    # odd cell (a, b, d), (b, c, d); even cell (a, b, c), (a, c, d).
+    pattern = []
+    for p in (0, 1):
+        corners = []
+        for i in range(cells):
+            a, b, c, d = i, i + 1, i + nx + 1, i + nx
+            corners += ((a, b, d), (b, c, d)) if (i + p) % 2 else ((a, b, c), (a, c, d))
+        pattern.append(tuple(zip(*corners)))
+    first, second, third = [], [], []
+    rows = [_row_bits(values[j * nx:(j + 1) * nx]) for j in range(ny)]
+    lower_t0, lower_t1 = [], []  # per row: triangles T0 / T1 with sand
+    for j in range(ny - 1):
+        a, d = rows[j], rows[j + 1]
+        b, c = a >> 1, d >> 1
+        o = odd[j % 2]
+        e = full & ~o
+        t0 = ((a | b | d) & o | (a | b | c) & e) & full
+        t1 = ((b | c | d) & o | (a | c | d) & e) & full
+        lower_t0.append(t0)
+        lower_t1.append(t1)
+        if not (t0 or t1):
+            continue
+        chosen = bytearray(2 * cells)
+        chosen[0::2], chosen[1::2] = _flags(t0, cells), _flags(t1, cells)
+        row = j * nx
+        for target, relative in zip((first, second, third), pattern[j % 2]):
+            target.extend(map(add, compress(relative, chosen), repeat(row)))
+
+    nodes = sorted(set(first).union(second, third))
+    bottom = dict(zip(nodes, count()))
+    wet = list(compress(nodes, map(gt, map(values.__getitem__, nodes), repeat(0))))
+    top = dict(bottom)
+    top.update(zip(wet, count(len(nodes))))
+    columns = list(map(mod, nodes, repeat(nx))) + list(map(mod, wet, repeat(nx)))
+    lines = list(map(floordiv, nodes, repeat(nx))) + list(map(floordiv, wet, repeat(nx)))
+    if base is None:
+        floors = [z + 0.0] * len(nodes)
+        tops = [z + 0.0 + values[node] for node in wet]
+    else:
+        floors = list(map(add, repeat(z), map(base.__getitem__, nodes)))
+        tops = list(map(add, map(add, repeat(z), map(base.__getitem__, wet)),
+                        map(values.__getitem__, wet)))
+        floors = list(map(add, floors, repeat(0.0)))
+    coordinates = [0.0] * (3 * len(columns))
+    coordinates[0::3] = list(map(xs.__getitem__, columns))
+    coordinates[1::3] = list(map(ys.__getitem__, lines))
+    coordinates[2::3] = floors + tops
+
+    # Top face (a, b, c) and bottom face (c, b, a) of every triangle.
+    faces = [0] * (8 * len(first))
+    faces[0::8] = list(map(top.__getitem__, first))
+    faces[1::8] = list(map(top.__getitem__, second))
+    faces[2::8] = faces[3::8] = list(map(top.__getitem__, third))
+    faces[4::8] = list(map(bottom.__getitem__, third))
+    faces[5::8] = list(map(bottom.__getitem__, second))
+    faces[6::8] = faces[7::8] = list(map(bottom.__getitem__, first))
+
+    # Open edges u -> v, directed as in their triangle with sand.
+    edges = []
+    for j in range(ny):
+        if j < ny - 1:
+            t0, t1, o = lower_t0[j], lower_t1[j], odd[j % 2]
+            row, up = j * nx, (j + 1) * nx
+            # Diagonals: odd cell T0 b -> d, T1 d -> b; even T0 c -> a, T1 a -> c.
+            for i in _set_bits((t0 ^ t1) & t0):
+                edges.append((row + i + 1, up + i) if o >> i & 1 else (up + i + 1, row + i))
+            for i in _set_bits((t0 ^ t1) & t1):
+                edges.append((up + i, row + i + 1) if o >> i & 1 else (row + i, up + i + 1))
+            # Vertical line i: right-edge triangle of cell i - 1 (b -> c),
+            # left-edge triangle of cell i (d -> a).
+            left_edge = t0 & o | t1 & ~o
+            right_edge = (t0 & ~o | t1 & o) << 1
+            for i in _set_bits(right_edge & ~left_edge):
+                edges.append((row + i, up + i))
+            for i in _set_bits(left_edge & ~right_edge):
+                edges.append((up + i, row + i))
+        # Horizontal line j: T0 of row j above (a -> b), T1 of row j - 1 below (c -> d).
+        above = lower_t0[j] if j < ny - 1 else 0
+        below = lower_t1[j - 1] if j else 0
+        row = j * nx
+        for i in _set_bits(above & ~below):
+            edges.append((row + i, row + i + 1))
+        for i in _set_bits(below & ~above):
+            edges.append((row + i + 1, row + i))
+    for u, v in edges:
+        face = list(dict.fromkeys((top[v], top[u], bottom[u], bottom[v])))
+        if len(face) == 4:
+            faces += face
+        elif len(face) == 3:
+            faces += (*face, face[2])
+    return coordinates, faces
+
+
+def _struct_array(kind, values, item, width):
+    """.NET array of the blittable struct ``kind`` filled from a flat list."""
+    import clr
+    from System.Runtime.InteropServices import GCHandle, GCHandleType, Marshal
+
+    clr_type = clr.GetClrType(kind)
+    if Marshal.SizeOf(clr_type) != width * Marshal.SizeOf(clr.GetClrType(item)):
+        raise TypeError("Unexpected struct layout")
+    target = Array.CreateInstance(clr_type, len(values) // width)
+    source = Array[item](values)
+    handle = GCHandle.Alloc(target, GCHandleType.Pinned)
+    try:
+        Marshal.Copy(source, 0, handle.AddrOfPinnedObject(), len(values))
+    finally:
+        handle.Free()
+    return target
+
+
+def _filled_mesh(coordinates, faces):
+    """Mesh from flat vertex and face lists.
+
+    Copies both lists in bulk (two .NET calls instead of one per vertex and
+    face); if that is unavailable or the result does not match, the mesh is
+    built item by item.
+    """
+    from System import Double, Int32
+
+    count, face_count = len(coordinates) // 3, len(faces) // 4
+    mesh = rg.Mesh()
+    mesh.Vertices.UseDoublePrecisionVertices = True
+    try:
+        mesh.Vertices.AddVertices(_struct_array(rg.Point3d, coordinates, Double, 3))
+        mesh.Faces.AddFaces(_struct_array(rg.MeshFace, faces, Int32, 4))
+        ok = mesh.Vertices.Count == count and mesh.Faces.Count == face_count
+        for k in {0, count // 2, count - 1} if ok and count else ():
+            p = mesh.Vertices.Point3dAt(k)
+            ok = ok and (p.X, p.Y, p.Z) == tuple(coordinates[3 * k:3 * k + 3])
+        for k in {0, face_count // 2, face_count - 1} if ok and face_count else ():
+            f = mesh.Faces[k]
+            ok = ok and (f.A, f.B, f.C, f.D) == tuple(faces[4 * k:4 * k + 4])
+    except Exception:
+        ok = False
+    if ok:
+        return mesh
+    mesh = rg.Mesh()
+    mesh.Vertices.UseDoublePrecisionVertices = True
+    for k in range(0, len(coordinates), 3):
+        mesh.Vertices.Add(coordinates[k], coordinates[k + 1], coordinates[k + 2])
+    for k in range(0, len(faces), 4):
+        a, b, c, d = faces[k:k + 4]
+        if c == d:
+            mesh.Faces.AddFace(a, b, c)
+        else:
+            mesh.Faces.AddFace(a, b, c, d)
+    return mesh
+
+
 def _sand_mesh(xs, ys, values, z, *, crease=True, base=None):
     """Closed sand mesh of thickness ``values`` on top of ``base`` (default 0)."""
-    from .sand_tools import triangles
-
     if not any(values):
         return None
     if min(values) == max(values) and (base is None or min(base) == max(base)):
         floor = None if base is None else (base[0],) * 4
         xs, ys, values, base = (xs[0], xs[-1]), (ys[0], ys[-1]), (values[0],) * 4, floor
-    mesh = rg.Mesh()
-    mesh.Vertices.UseDoublePrecisionVertices = True
-    top, bottom, boundary = {}, {}, {}
-
-    def vertex(node, upper):
-        indices = top if upper and values[node] > 0 else bottom
-        if node not in indices:
-            x, y = xs[node % len(xs)], ys[node // len(xs)]
-            thickness = values[node] if indices is top else 0.0
-            level = base[node] if base is not None else 0.0
-            indices[node] = mesh.Vertices.Add(x, y, z + level + thickness)
-        return indices[node]
-
-    for a, b, c in triangles(xs, ys):
-        if not (values[a] or values[b] or values[c]):
-            continue
-        mesh.Faces.AddFace(*(vertex(i, True) for i in (a, b, c)))
-        mesh.Faces.AddFace(*(vertex(i, False) for i in (c, b, a)))
-        for u, v in ((a, b), (b, c), (c, a)):
-            if (v, u) in boundary:
-                del boundary[v, u]
-            else:
-                boundary[u, v] = None
-    for a, b in boundary:
-        face = list(dict.fromkeys((vertex(b, True), vertex(a, True),
-                                    vertex(a, False), vertex(b, False))))
-        if len(face) >= 3:
-            mesh.Faces.AddFace(*face)
+    mesh = _filled_mesh(*_mesh_lists(xs, ys, values, z, base))
     # Do not average the vertical side normals into the sand surface.
     if crease:
         mesh.Unweld(math.radians(55), True)
@@ -230,24 +398,68 @@ def _sand_mesh(xs, ys, values, z, *, crease=True, base=None):
     return mesh
 
 
-def _height_surface(xs, ys, heights):
-    """NURBS surface whose control net has the absolute z ``heights``."""
+def _net(xs, ys, heights, u_inner):
+    """Flat x, y, z of the control net, u (along X) inner or v (along Y) inner."""
     nx, ny = len(xs), len(ys)
+    if u_inner:  # the order of heights: index i + j * nx
+        us = list(xs) * ny
+        vs = list(chain.from_iterable(map(repeat, ys, repeat(nx))))
+        zs = heights
+    else:
+        us = list(chain.from_iterable(map(repeat, xs, repeat(ny))))
+        vs = list(ys) * nx
+        zs = list(chain.from_iterable(heights[i::nx] for i in range(nx)))
+    flat = [0.0] * (3 * nx * ny)
+    flat[0::3], flat[1::3], flat[2::3] = us, vs, zs
+    return flat
+
+
+def _height_surface(xs, ys, heights):
+    """NURBS surface whose control net has the absolute z ``heights``.
+
+    The net goes to Rhino in one bulk call. CreateFromPoints only supplies
+    clamped knots; its point order is checked at sample control points, so
+    a different order is detected. If neither order fits, every control
+    point is set by (u, v) as before.
+    """
+    from System import Double
+
+    nx, ny = len(xs), len(ys)
+    heights = list(heights)
+    degrees = min(3, nx - 1), min(3, ny - 1)
+    samples = {(0, 0), (nx - 1, 0), (0, ny - 1), (nx - 1, ny - 1), (1, 0), (0, 1),
+               (nx // 3, ny // 2), (2 * nx // 3, ny // 5), (nx // 2, 2 * ny // 3)}
 
     def control(i, j):
         return rg.Point3d(xs[i], ys[j], heights[i + j * nx])
 
-    # CreateFromPoints only supplies clamped knots; its point order is ambiguous
-    # for non-square grids, so every control point is set by (u, v) below.
-    points = Array[rg.Point3d]([control(i, j) for i in range(nx) for j in range(ny)])
-    surface = rg.NurbsSurface.CreateFromPoints(
-        points, nx, ny, min(3, nx - 1), min(3, ny - 1),
-    )
-    if surface is None or surface.Points.CountU != nx or surface.Points.CountV != ny:
-        raise RuntimeError("Die glatte Sandfläche konnte nicht erzeugt werden.")
-    for i in range(nx):
-        for j in range(ny):
-            surface.Points.SetPoint(i, j, control(i, j))
+    def matches(surface):
+        if surface is None or surface.Points.CountU != nx or surface.Points.CountV != ny:
+            return False
+        for i, j in samples:
+            p = surface.Points.GetControlPoint(i, j).Location
+            if (p.X, p.Y, p.Z) != (xs[i], ys[j], heights[i + j * nx]):
+                return False
+        return True
+
+    surface = None
+    for u_inner in (False, True):
+        try:
+            points = _struct_array(rg.Point3d, _net(xs, ys, heights, u_inner), Double, 3)
+            candidate = rg.NurbsSurface.CreateFromPoints(points, nx, ny, *degrees)
+        except Exception:
+            break
+        if matches(candidate):
+            surface = candidate
+            break
+    if surface is None:
+        points = Array[rg.Point3d]([control(i, j) for i in range(nx) for j in range(ny)])
+        surface = rg.NurbsSurface.CreateFromPoints(points, nx, ny, *degrees)
+        if surface is None or surface.Points.CountU != nx or surface.Points.CountV != ny:
+            raise RuntimeError("Die glatte Sandfläche konnte nicht erzeugt werden.")
+        for i in range(nx):
+            for j in range(ny):
+                surface.Points.SetPoint(i, j, control(i, j))
     if not surface.IsValid:
         raise RuntimeError("Die glatte Sandfläche konnte nicht erzeugt werden.")
     return surface
@@ -278,21 +490,57 @@ def _close_down(surface, bottom, tolerance):
     return solid
 
 
+def _cap(part, tolerance):
+    """Closed Brep of a trimmed piece, or None if its holes cannot be capped."""
+    # Every piece still carries the whole control net: keep only the spans
+    # inside its trim (same shape), which makes capping and display lighter.
+    shrunk = part.DuplicateBrep()
+    shrunk.Faces.ShrinkFaces()
+    for candidate in (shrunk, part):
+        capped = candidate.CapPlanarHoles(tolerance)
+        if capped is not None and capped.IsValid and capped.IsSolid:
+            if capped.SolidOrientation == rg.BrepSolidOrientation.Inward:
+                capped.Flip()
+            return capped
+    return None
+
+
+# Lifts of the trim plane (in tolerances) tried one after the other.
+_TRIM_LIFTS = (0, 3, 9, 27)
+
+
 def _trim_floor(solid, z, tolerance):
-    """Keep the closed parts of ``solid`` above the plane at ``z``."""
-    # Plane trimming keeps the side opposite the normal: retain sand above z.
-    parts = solid.Trim(rg.Plane(rg.Point3d(0, 0, z), rg.Vector3d(0, 0, -1)), tolerance)
-    if parts is None or len(parts) == 0:
-        raise RuntimeError("Die Sandhülle konnte nicht am Boden beschnitten werden.")
-    result = []
-    for part in parts:
-        capped = part.CapPlanarHoles(tolerance)
-        if capped is None or not capped.IsValid or not capped.IsSolid:
-            raise RuntimeError("Der beschnittene Sand ist kein geschlossener Brep.")
-        if capped.SolidOrientation == rg.BrepSolidOrientation.Inward:
-            capped.Flip()
-        result.append(capped)
-    return result
+    """Keep the closed parts of ``solid`` above the plane at ``z``.
+
+    Where the sand surface only touches the plane (saddles between funnels,
+    tops of almost dry spots), the trim curves pinch and a piece cannot be
+    capped. Then the plane is lifted by a few tolerances and the trim is
+    repeated. Pieces that still fail but are thinner than ``_SLIVER``
+    tolerances are invisible slivers and are left out.
+    """
+    message = "Die Sandhülle konnte nicht am Boden beschnitten werden."
+    for lift in _TRIM_LIFTS:
+        level = z + lift * tolerance
+        # Plane trimming keeps the side opposite the normal: retain sand above.
+        parts = solid.Trim(rg.Plane(rg.Point3d(0, 0, level), rg.Vector3d(0, 0, -1)),
+                           tolerance)
+        if parts is None or len(parts) == 0:
+            continue
+        result = []
+        for part in parts:
+            capped = _cap(part, tolerance)
+            if capped is not None:
+                result.append(capped)
+            elif part.GetBoundingBox(True).Max.Z - level > _SLIVER * tolerance:
+                message = "Der beschnittene Sand ist kein geschlossener Brep."
+                break
+        else:
+            return result
+    raise RuntimeError(f"{message} (Ebene z={z:g}, auch um bis zu "
+                       f"{_TRIM_LIFTS[-1]} Toleranzen angehoben)")
+
+
+_SLIVER = 20
 
 
 def _smooth_solid(xs, ys, values, z, limit, tolerance):
@@ -349,40 +597,51 @@ def _smooth_upper(xs, ys, values, z, limit, tolerance):
     return _smooth_solid(xs, ys, values, z, limit, tolerance)
 
 
-_STEP_INPUT = re.compile(r"(cut_geo|sand_color)_([0-9]+)")
+def _build_all(jobs, *, parallel):
+    """Results of argument-free jobs, in order.
+
+    With ``parallel`` the jobs run in threads. RhinoCommon releases the GIL in
+    its native geometry calls, so independent Brep builds (surface, trim,
+    cap) overlap on several cores. Set PARALLEL_BREPS = False to build them
+    one after the other.
+    """
+    if not (parallel and PARALLEL_BREPS) or len(jobs) < 2:
+        return [job() for job in jobs]
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(len(jobs), os.cpu_count() or 1)) as pool:
+        return list(pool.map(lambda job: job(), jobs))
+
+
+PARALLEL_BREPS = True
+
+
 _SAND_COLOR = (201, 169, 118)
 
+# Access of the per-step inputs: one branch of cut_geos per step, one list
+# item of sand_colors / sand_heights per step.
+_STEP_ACCESS = {"cut_geos": "tree", "sand_colors": "list", "sand_heights": "list"}
 
-def step_inputs(namespace):
-    """Collect the optional inputs cut_geo_N and sand_color_N for N >= 2.
-
-    In Grasshopper pass ``**sand.step_inputs(globals())`` to ``experiment``;
-    unconnected inputs (None) are skipped. Inputs named cut_geo_N are switched
-    to List Access, otherwise Grasshopper would run the script once per item.
-    """
-    _list_access(namespace.get("ghenv"))
-    result = {}
-    for name, value in dict(namespace).items():
-        match = _STEP_INPUT.fullmatch(name)
-        if match and int(match.group(2)) >= 2 and value is not None:
-            result[name] = value
-    return result
+# Single cut geometries, which must not be split into one step per element
+# (a Polyline, for example, is iterable).
+_CUT_ITEMS = (rg.GeometryBase, rg.Point3d, rg.Line, rg.Circle, rg.Arc,
+              rg.Polyline, rg.Rectangle3d, rg.Ellipse)
 
 
-def _list_access(ghenv):
-    """Switch cut_geo_N inputs to List Access and schedule a new solution."""
+def _step_access(ghenv):
+    """Set the access of cut_geos, sand_colors and sand_heights and re-solve."""
     if ghenv is None:
         return
     import Grasshopper
 
+    access = Grasshopper.Kernel.GH_ParamAccess
     component = ghenv.Component
-    changed = False
+    changed = []
     for param in component.Params.Input:
-        if (_STEP_INPUT.fullmatch(param.NickName or "")
-                and param.NickName.startswith("cut_geo_")
-                and param.Access != Grasshopper.Kernel.GH_ParamAccess.list):
-            param.Access = Grasshopper.Kernel.GH_ParamAccess.list
-            changed = True
+        wanted = _STEP_ACCESS.get(param.NickName or "")
+        if wanted is not None and param.Access != getattr(access, wanted):
+            param.Access = getattr(access, wanted)
+            changed.append(f"{param.NickName} → {wanted.capitalize()} Access")
     if not changed:
         return
     document = component.OnPingDocument()
@@ -391,8 +650,66 @@ def _list_access(ghenv):
             1, Grasshopper.Kernel.GH_Document.GH_ScheduleDelegate(
                 lambda _: component.ExpireSolution(False)),
         )
-    raise ValueError("cut_geo_N stand auf Item Access und wurde auf List Access "
-                     "umgestellt; die Berechnung startet neu.")
+    raise ValueError(f"Zugriff umgestellt ({', '.join(changed)}); "
+                     "die Berechnung startet neu.")
+
+
+def _unwrap(value):
+    return getattr(value, "Value", value) if hasattr(value, "ScriptVariable") else value
+
+
+def _per_step(value):
+    """Entries of a list input as a Python list; a single value is one entry."""
+    if value is None:
+        return []
+    value = _unwrap(value)
+    if hasattr(value, "AllData"):
+        return list(value.AllData())
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
+        return [value]
+    return list(value)
+
+
+def _step_cuts(value):
+    """Cut geometry per step: tree branches, list items or a single geometry."""
+    if value is None:
+        return []
+    if hasattr(value, "Branches"):
+        return [list(branch) for branch in value.Branches]
+    if (isinstance(value, (_CUT_ITEMS, Guid, str, bytes))
+            or hasattr(value, "ScriptVariable") or not hasattr(value, "__iter__")):
+        return [value]
+    return list(value)
+
+
+def _step_colors(value):
+    """Colours per step; a single colour (also an RGB tuple) is one entry."""
+    value = _unwrap(value)
+    if isinstance(value, (tuple, list)) and value and all(
+            isinstance(c, (int, float)) for c in value):
+        return [value]
+    if value is not None and all(hasattr(value, key) for key in ("R", "G", "B")):
+        return [value]
+    return _per_step(value)
+
+
+def _step_heights(value, steps, height):
+    """Initial sand height in the upper box per step; the last one repeats."""
+    entries = _per_step(value)
+    if not entries:
+        raise ValueError("sand_heights braucht mindestens eine Höhe.")
+    if any(_unwrap(entry) is None for entry in entries):
+        raise ValueError("sand_heights enthält leere Einträge.")
+    heights = [_number(entry, "sand_heights") for entry in entries]
+    heights += heights[-1:] * (steps - len(heights))
+    heights = heights[:steps]
+    if min(heights) < 0 or max(heights) > height:
+        raise ValueError(f"sand_heights müssen zwischen 0 und height ({height:g}) liegen.")
+    if math.fsum(heights) > height:
+        raise ValueError(f"Der Sand aller steps (Summe der sand_heights = "
+                         f"{math.fsum(heights):g}) muss in die untere Box "
+                         f"(height = {height:g}) passen.")
+    return heights
 
 
 def _sand_key(k):
@@ -413,49 +730,57 @@ def _shift(shapes, dy):
     return shapes
 
 
-def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, width,
-               height, wall_height, angle, time, diameter, volume, *,
+def experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, width,
+               height, wall_height, angle, time, diameter, sand_heights, *,
                mesh=True, mesh_size=0, crater=10, rounding=3,
-               wall_color=None, floor_color=None, sand_color_1=None,
+               wall_color=None, floor_color=None, sand_colors=None,
                steps=1, step=1, distance=0,
-               cache_id="assignment03", doc=None, force=False, **step_inputs):
-    """Cache the chambers and return (Rhino object IDs, transferred volume, floor).
-
-    ``floor`` is the perforated plate (floor) of upper box 1 as Breps, always
-    in its initial position above the lower box, independent of ``step``. ``ids`` and ``transferred``
-    are informational only; the geometry is written to the Rhino document.
+               cache_id="assignment03", doc=None, force=False, ghenv=None):
+    """Cache the chambers in the Rhino document; nothing is returned.
 
     The separator is at z=height, chambers run from z=0 to z=2*height.
     Custom apertures supplement the layout. ``time`` is normalized and clamped
     to 0-1: at 0 all sand of the current step is in its upper box, at 1 it has
     fully drained. Walls can be shorter than the sand envelope.
-    ``wall_color``, ``floor_color`` and ``sand_color_N`` set layer and
+    ``wall_color``, ``floor_color`` and ``sand_colors`` set layer and
     material colours; empty inputs keep the defaults.
 
     ``steps`` upper boxes stand in a row along Y, spaced by width + distance.
     Box ``step`` is above the lower box, earlier boxes have moved on to -Y,
-    later ones wait at +Y. Box N is cut by ``cut_geo_N`` (drawn above the
-    lower box like ``cut_geo_1``) plus the layout. The lower box holds the
-    layers of steps 1 to ``step``; earlier steps are fully drained, later ones
-    are still full. ``step = steps + 1`` moves all boxes past the lower box
-    (all drained, the lower box is free). The returned volume is that of the
-    current step, or of the last step when step = steps + 1.
-    Further ``cut_geo_N`` and ``sand_color_N`` (N >= 2) are keyword
-    arguments, see ``step_inputs``.
+    later ones wait at +Y. The lower box holds the layers of steps 1 to
+    ``step``; earlier steps are fully drained, later ones are still full.
+    ``step = steps + 1`` moves all boxes past the lower box (all drained, the
+    lower box is free).
+
+    Per step N (entries beyond ``steps`` are ignored):
+
+    * ``cut_geos``: branch N of a tree (or item N of a list of lists) holds
+      the cuts of box N, drawn above the lower box; they supplement the
+      layout. Missing branches: layout only. A single geometry or a tree with
+      one branch belongs to step 1.
+    * ``sand_heights``: height of the sand block in box N at time 0, in model
+      units (0 to ``height``). A shorter list repeats its last height; the sum
+      must fit into the lower box.
+    * ``sand_colors``: colour of sand layer N; missing entries keep the
+      default colour.
+
+    With ``ghenv`` the component's inputs are switched to the access they
+    need (``cut_geos`` Tree, ``sand_colors``/``sand_heights`` List Access).
     """
     from . import layer
     from .sand_tools import boxes, openings, buried_sand
 
+    _step_access(ghenv)
     doc = layer._document(doc)
     tolerance = doc.ModelAbsoluteTolerance
     layout = str(getattr(layout, "Value", layout)).strip().lower()
     hole_size = str(getattr(hole_size, "Value", hole_size)).strip().lower()
     if layout not in ("single", "grid", "random", "none") or hole_size not in ("uniform", "random"):
         raise ValueError("layout: single/grid/random/none; hole_size: uniform/random.")
-    length, width, height, wall_height, angle, time, diameter, volume = (
+    length, width, height, wall_height, angle, time, diameter = (
         _number(value, name) for name, value in zip(
-            "length width height wall_height angle time diameter volume".split(),
-            (length, width, height, wall_height, angle, time, diameter, volume),
+            "length width height wall_height angle time diameter".split(),
+            (length, width, height, wall_height, angle, time, diameter),
         )
     )
     steps = 1 if steps is None else int(round(_number(steps, "steps")))
@@ -467,34 +792,30 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
     step = max(1, min(steps + 1, step))
     if min(length, width, height) <= tolerance or not 0 < angle < 90:
         raise ValueError("Boxmaße müssen größer als die Rhino-Toleranz sein; 0 < angle < 90°.")
-    if min(wall_height, time, diameter, volume, distance) < 0 or volume > length * width * height:
-        raise ValueError("Negative Werte sind nicht erlaubt; volume muss in die obere Box passen.")
-    if steps * volume > length * width * height:
-        raise ValueError("Der Sand aller steps (steps * volume) muss in die untere Box passen.")
+    if min(wall_height, time, diameter, distance) < 0:
+        raise ValueError("Negative Werte sind nicht erlaubt.")
+    heights = _step_heights(sand_heights, steps, height)
+    volumes = [h * length * width for h in heights]
     time = max(0.0, min(1.0, time))
     param_1 = max(-1, min(1, _number(param_1, "param_1")))
     param_2 = max(-1, min(1, _number(param_2, "param_2")))
     seed = int(_number(seed, "seed"))
 
-    cut_geos, raw_colors = {1: cut_geo_1}, {1: sand_color_1}
-    for name, value in step_inputs.items():
-        match = _STEP_INPUT.fullmatch(name)
-        if match is None or int(match.group(2)) < 2:
-            raise TypeError(f"Unbekannter Parameter: {name}")
-        target = cut_geos if match.group(1) == "cut_geo" else raw_colors
-        target[int(match.group(2))] = value
-    colors = {k: _color(raw_colors.get(k), f"sand_color_{k}", _SAND_COLOR)
+    raw_colors = _step_colors(sand_colors)
+    colors = {k: _color(raw_colors[k - 1] if k <= len(raw_colors) else None,
+                        f"sand_colors[{k - 1}]", _SAND_COLOR)
               for k in range(1, steps + 1)}
+    cuts = _step_cuts(cut_geos)
 
     plates = []
     for k in range(1, steps + 1):
         try:
             plates.append(openings(
-                layout, param_1, param_2, cut_geos.get(k), hole_size, seed,
-                length, width, height, diameter, tolerance, doc=doc,
+                layout, param_1, param_2, cuts[k - 1] if k <= len(cuts) else None,
+                hole_size, seed, length, width, height, diameter, tolerance, doc=doc,
             ))
         except ValueError as error:
-            raise ValueError(f"cut_geo_{k}: {error}") from error
+            raise ValueError(f"cut_geos (step {k}): {error}") from error
     mesh = getattr(mesh, "Value", mesh)
     if not isinstance(mesh, bool):
         raise ValueError("mesh muss ein Boolean Toggle sein; Auflösung über mesh_size einstellen.")
@@ -511,22 +832,22 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
                          clearance=clearance)
     lower_walls, upper_walls = walls[:len(walls) // 2], walls[len(walls) // 2:]
     slope = math.tan(math.radians(angle))
-    fill = volume / (length * width)
     offsets = {k: (k - step) * (width + distance) for k in range(1, steps + 1)}
     sand = {k: [] for k in range(1, steps + 1)}
 
     if steps == 1 and step == 1:
+        volume, fill = volumes[0], heights[0]
         sources = plates[0][0]
         has_slots = any(len(source) > 3 for source in sources)
         profiles = {}
         if mesh or not has_slots:
-            xs, ys, lower, upper, transferred = buried_sand(
+            xs, ys, lower, upper, _ = buried_sand(
                 length, width, height, slope, volume, time, sources,
                 mesh_size=mesh_size if mesh else 0, crater=crater, rounding=rounding,
                 profiles=None if mesh else profiles,
             )
         else:
-            xs, ys, lower, upper, transferred = buried_sand(
+            xs, ys, lower, upper, _ = buried_sand(
                 length, width, height, slope, volume, time, sources,
                 mesh_size=mesh_size, crater=crater, rounding=rounding,
             )
@@ -537,13 +858,14 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
         elif has_slots:
             # Spline cuts cannot be cut analytically: build both chambers as smooth
             # height-field Breps, which cannot fold or self-intersect.
-            sand[1] = [
-                *_smooth_solid(xs, ys, lower, clearance, height, tolerance),
-                *_smooth_upper(xs, ys, upper, height + clearance, fill, tolerance),
-            ]
+            lower_solids, upper_solids = _build_all([
+                partial(_smooth_solid, xs, ys, lower, clearance, height, tolerance),
+                partial(_smooth_upper, xs, ys, upper, height + clearance, fill, tolerance),
+            ], parallel=True)
+            sand[1] = [*lower_solids, *upper_solids]
         else:
             from .sand_tools import sand_solids
-            sand[1], transferred = sand_solids(
+            sand[1], _ = sand_solids(
                 length, width, height, clearance, slope, fill,
                 sources, profiles.get('peaks', []), profiles.get('lower_peaks', []),
                 profiles.get('rims', ()), profiles.get('crowns', []),
@@ -554,33 +876,38 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
         # sand of the previous steps.
         grid = tuple(source for sources, _, _ in plates for source in sources)
         cumulative = None
-        transferred = 0.0
+        # (step, Y offset, job): the fields are solved in order, the shapes of
+        # all layers and boxes are built afterwards (Breps at the same time).
+        jobs = []
         for k, (sources, _, _) in enumerate(plates, 1):
             t = 1.0 if k < step else time if k == step else 0.0
-            xs, ys, top, upper, moved = buried_sand(
-                length, width, height, slope, volume, t, sources,
+            xs, ys, top, upper, _ = buried_sand(
+                length, width, height, slope, volumes[k - 1], t, sources,
                 mesh_size=mesh_size, crater=crater, rounding=rounding,
                 base=cumulative, grid_sources=grid,
             )
-            if k == min(step, steps):
-                transferred = moved
             if k <= step:
                 base = cumulative if cumulative is not None else [0.0] * len(top)
                 if mesh:
-                    layer_mesh = _sand_mesh(
-                        xs, ys, [max(0.0, a - b) for a, b in zip(top, base)],
-                        clearance, base=base,
-                    )
-                    sand[k].extend([layer_mesh] if layer_mesh is not None else [])
+                    layer_job = partial(_sand_mesh, xs, ys,
+                                        [max(0.0, a - b) for a, b in zip(top, base)],
+                                        clearance, base=base)
                 else:
-                    sand[k].extend(_layer_solid(xs, ys, base, top, clearance, height, tolerance, k))
+                    layer_job = partial(_layer_solid, xs, ys, base, top, clearance,
+                                        height, tolerance, k)
+                jobs.append((k, 0, layer_job))
                 cumulative = top
             if mesh:
-                upper_mesh = _sand_mesh(xs, ys, upper, height + clearance)
-                shapes = [upper_mesh] if upper_mesh is not None else []
+                upper_job = partial(_sand_mesh, xs, ys, upper, height + clearance)
             else:
-                shapes = _smooth_upper(xs, ys, upper, height + clearance, fill, tolerance)
-            sand[k].extend(_shift(shapes, offsets[k]))
+                upper_job = partial(_smooth_upper, xs, ys, upper, height + clearance,
+                                    heights[k - 1], tolerance)
+            jobs.append((k, offsets[k], upper_job))
+        results = _build_all([job for _, _, job in jobs], parallel=not mesh)
+        for (k, dy, _), shapes in zip(jobs, results):
+            if not isinstance(shapes, list):
+                shapes = [] if shapes is None else [shapes]
+            sand[k].extend(_shift(shapes, dy))
 
     outlines, separators, box_walls = [], [], list(lower_walls)
     for k, (_, holes, plate) in enumerate(plates, 1):
@@ -588,8 +915,6 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
         separators.extend(_shift(plate, offsets[k]))
         copies = upper_walls if not offsets[k] else [w.DuplicateBrep() for w in upper_walls]
         box_walls.extend(_shift(copies, offsets[k]))
-    # Floor (perforated plate) of upper box 1, moved back above the lower box.
-    plate_1 = _shift([brep.DuplicateBrep() for brep in plates[0][2]], -offsets[1])
 
     palette = {"hole": ("01_Loch", (0, 0, 0), 0, 0)}
     groups = {"hole": outlines}
@@ -600,8 +925,7 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
     palette["walls"] = ("04_Waende", wall_color, 70, 0.08)
     groups["floor"] = [*floor, *separators]
     groups["walls"] = box_walls
-    ids = layer.cache_geometry(
+    layer.cache_geometry(
         groups, cache_id, doc=doc, force=force, palette=palette, root="CDF_Sandhaufen",
         transparencies={"walls": 0.82}, shadowless=("walls",),
     )
-    return ids, transferred, plate_1
