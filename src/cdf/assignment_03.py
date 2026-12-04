@@ -4,7 +4,7 @@ In a Grasshopper Python 3 component (``cut_geo_N``: List Access, optional;
 further inputs ``cut_geo_2``, ``sand_color_2``, ... are optional)::
 
     from cdf import assignment_03 as sand
-    ids, transferred = sand.experiment(
+    ids, transferred, floor = sand.experiment(
         layout, param_1, param_2, cut_geo_1, hole_size, seed, length, width,
         height, wall_height, angle, time, diameter, volume,
         mesh=mesh, mesh_size=mesh_size, crater=crater, rounding=rounding,
@@ -26,8 +26,9 @@ and ``hole_size``; other curves become slots and points become holes.
 ``wall_color``, ``floor_color`` and ``sand_color_N`` (e.g. Colour Swatches,
 optional) set the layer and material colour of walls, floors and sand.
 ``steps`` upper boxes stand in a row along Y (spacing width + ``distance``);
-``step`` selects the box above the lower box. Each step pours its own sand
-layer onto the layers of the previous steps. With ``steps`` > 1 Brep mode
+``step`` selects the box above the lower box; ``step = steps + 1`` moves all
+upper boxes past it. Each step pours its own sand layer onto the layers of
+the previous steps. With ``steps`` > 1 Brep mode
 always uses smooth height-field Breps; the Brep of a later layer also
 encloses the sand below it (no Booleans), meshes are exact layers.
 In Brep mode with spline cuts, both chambers are smooth single-valued NURBS
@@ -418,7 +419,11 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
                wall_color=None, floor_color=None, sand_color_1=None,
                steps=1, step=1, distance=0,
                cache_id="assignment03", doc=None, force=False, **step_inputs):
-    """Cache the chambers and return (Rhino object IDs, transferred volume).
+    """Cache the chambers and return (Rhino object IDs, transferred volume, floor).
+
+    ``floor`` is the perforated plate (floor) of upper box 1 as Breps, always
+    in its initial position above the lower box, independent of ``step``. ``ids`` and ``transferred``
+    are informational only; the geometry is written to the Rhino document.
 
     The separator is at z=height, chambers run from z=0 to z=2*height.
     Custom apertures supplement the layout. ``time`` is normalized and clamped
@@ -432,7 +437,9 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
     later ones wait at +Y. Box N is cut by ``cut_geo_N`` (drawn above the
     lower box like ``cut_geo_1``) plus the layout. The lower box holds the
     layers of steps 1 to ``step``; earlier steps are fully drained, later ones
-    are still full. The returned volume is that of the current step.
+    are still full. ``step = steps + 1`` moves all boxes past the lower box
+    (all drained, the lower box is free). The returned volume is that of the
+    current step, or of the last step when step = steps + 1.
     Further ``cut_geo_N`` and ``sand_color_N`` (N >= 2) are keyword
     arguments, see ``step_inputs``.
     """
@@ -456,7 +463,8 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
     distance = 0.0 if distance is None else _number(distance, "distance")
     if steps < 1:
         raise ValueError("steps muss mindestens 1 sein.")
-    step = max(1, min(steps, step))
+    # step = steps + 1 moves every upper box past the lower box.
+    step = max(1, min(steps + 1, step))
     if min(length, width, height) <= tolerance or not 0 < angle < 90:
         raise ValueError("Boxmaße müssen größer als die Rhino-Toleranz sein; 0 < angle < 90°.")
     if min(wall_height, time, diameter, volume, distance) < 0 or volume > length * width * height:
@@ -507,7 +515,7 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
     offsets = {k: (k - step) * (width + distance) for k in range(1, steps + 1)}
     sand = {k: [] for k in range(1, steps + 1)}
 
-    if steps == 1:
+    if steps == 1 and step == 1:
         sources = plates[0][0]
         has_slots = any(len(source) > 3 for source in sources)
         profiles = {}
@@ -554,7 +562,7 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
                 mesh_size=mesh_size, crater=crater, rounding=rounding,
                 base=cumulative, grid_sources=grid,
             )
-            if k == step:
+            if k == min(step, steps):
                 transferred = moved
             if k <= step:
                 base = cumulative if cumulative is not None else [0.0] * len(top)
@@ -580,6 +588,8 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
         separators.extend(_shift(plate, offsets[k]))
         copies = upper_walls if not offsets[k] else [w.DuplicateBrep() for w in upper_walls]
         box_walls.extend(_shift(copies, offsets[k]))
+    # Floor (perforated plate) of upper box 1, moved back above the lower box.
+    plate_1 = _shift([brep.DuplicateBrep() for brep in plates[0][2]], -offsets[1])
 
     palette = {"hole": ("01_Loch", (0, 0, 0), 0, 0)}
     groups = {"hole": outlines}
@@ -594,4 +604,4 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
         groups, cache_id, doc=doc, force=force, palette=palette, root="CDF_Sandhaufen",
         transparencies={"walls": 0.82}, shadowless=("walls",),
     )
-    return ids, transferred
+    return ids, transferred, plate_1
