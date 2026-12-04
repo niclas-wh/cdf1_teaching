@@ -331,8 +331,9 @@ def _layer_solid(xs, ys, base, top, z, limit, tolerance):
     # both surfaces cross instead of coinciding.
     heights = [z + t - margin * (1 - max(0.0, d) / peak) for t, d in zip(top, delta)]
     bottom = min(min(heights), z) - 2 * margin
-    parts = _trim_floor(_close_down(_height_surface(xs, ys, heights), bottom, tolerance),
-                        z, tolerance)
+    # No floor trim: the cutter below reaches under the floor and removes
+    # everything beneath this layer, which avoids grazing cuts at thin edges.
+    parts = [_close_down(_height_surface(xs, ys, heights), bottom, tolerance)]
 
     # The cutter is the sand below, slightly lowered and extended past the
     # walls so that none of its faces coincide with the layer's faces.
