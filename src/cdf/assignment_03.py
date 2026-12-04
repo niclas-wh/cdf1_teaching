@@ -28,7 +28,8 @@ optional) set the layer and material colour of walls, floors and sand.
 ``steps`` upper boxes stand in a row along Y (spacing width + ``distance``);
 ``step`` selects the box above the lower box. Each step pours its own sand
 layer onto the layers of the previous steps. With ``steps`` > 1 Brep mode
-always uses smooth height-field Breps.
+always uses smooth height-field Breps; the Brep of a later layer also
+encloses the sand below it (no Booleans), meshes are exact layers.
 In Brep mode with spline cuts, both chambers are smooth single-valued NURBS
 height surfaces trimmed at their floor; the upper relief is negative
 (funnels below the fill plane).
@@ -312,61 +313,29 @@ def _smooth_solid(xs, ys, values, z, limit, tolerance):
     return _trim_floor(solid, z, tolerance) if needs_trim else [solid]
 
 
-def _layer_solid(xs, ys, base, top, z, limit, tolerance):
-    """Closed Breps of the sand between the surfaces ``base`` and ``top``.
+def _layer_solid(xs, ys, base, top, z, limit, tolerance, index):
+    """Closed Breps for the sand layer of step ``index`` between ``base`` and ``top``.
 
-    Both are heights above the floor ``z`` on the same grid. The upper face
-    is a smooth height surface; the lower face is the smooth surface of the
-    sand below, obtained by a Boolean difference with that sand.
+    Both are heights above the floor ``z`` on the same grid. Booleans between
+    dense NURBS height fields with many piles are unreliable, so the layer is
+    built as the smooth surface of all sand up to this step, closed at the
+    floor. Where this layer is dry its surface is lowered by index * 8 * tol,
+    so the older layers stay visible there and newer layers lie below older
+    ones. The Brep therefore contains the older sand beneath it as well.
     """
     delta = [t - b for t, b in zip(top, base)]
     if not delta or max(delta) <= tolerance:
         return []
-    if max(base) <= tolerance:
+    if index == 1:
         return _smooth_solid(xs, ys, top, z, limit, tolerance)
-
-    margin = 8 * tolerance
+    margin = 8 * tolerance * index
     peak = max(delta)
-    # Where this layer is dry, its surface lies below the sand underneath, so
-    # both surfaces cross instead of coinciding.
     heights = [z + t - margin * (1 - max(0.0, d) / peak) for t, d in zip(top, delta)]
-    bottom = min(min(heights), z) - 2 * margin
-    # No floor trim: the cutter below reaches under the floor and removes
-    # everything beneath this layer, which avoids grazing cuts at thin edges.
-    parts = [_close_down(_height_surface(xs, ys, heights), bottom, tolerance)]
-
-    # The cutter is the sand below, slightly lowered and extended past the
-    # walls so that none of its faces coincide with the layer's faces.
-    cutter = _height_surface(xs, ys, [z + b - margin / 2 for b in base])
-    cell = max(max(b - a for a, b in zip(xs, xs[1:])), max(b - a for a, b in zip(ys, ys[1:])))
-    for side in (rg.IsoStatus.West, rg.IsoStatus.East, rg.IsoStatus.South, rg.IsoStatus.North):
-        extended = cutter.Extend(side, cell, False)
-        if extended is None:
-            raise RuntimeError("Die Fläche des darunterliegenden Sandes konnte nicht verlängert werden.")
-        cutter = extended
-    cutter = _close_down(cutter, bottom - limit - 4 * cell, tolerance)
-
-    result = []
-    for part in parts:
-        curves = rg.Intersect.Intersection.BrepBrep(part, cutter, tolerance)
-        if curves is None or not curves[0] or len(curves[1]) == 0:
-            # Disjoint parts (e.g. a pile beside the older sand) make the Boolean
-            # fail: keep them whole, drop parts that lie within the older sand.
-            box = part.GetBoundingBox(True)
-            probe = part.ClosestPoint(box.Center)
-            if not cutter.IsPointInside(probe, tolerance, False):
-                result.append(part)
-            continue
-        pieces = rg.Brep.CreateBooleanDifference(part, cutter, tolerance)
-        if pieces is None or len(pieces) == 0:
-            raise RuntimeError("Die Sandschicht konnte nicht vom darunterliegenden Sand getrennt werden.")
-        for piece in pieces:
-            if piece is None or not piece.IsValid:
-                raise RuntimeError("Die Sandschicht ist kein gültiger Brep.")
-            if piece.IsSolid and piece.SolidOrientation == rg.BrepSolidOrientation.Inward:
-                piece.Flip()
-            result.append(piece)
-    return result
+    surface = _height_surface(xs, ys, heights)
+    if min(heights) > z + 2 * tolerance:
+        return [_close_down(surface, z, tolerance)]
+    solid = _close_down(surface, min(min(heights), z) - 16 * tolerance, tolerance)
+    return _trim_floor(solid, z, tolerance)
 
 
 def _smooth_upper(xs, ys, values, z, limit, tolerance):
@@ -596,7 +565,7 @@ def experiment(layout, param_1, param_2, cut_geo_1, hole_size, seed, length, wid
                     )
                     sand[k].extend([layer_mesh] if layer_mesh is not None else [])
                 else:
-                    sand[k].extend(_layer_solid(xs, ys, base, top, clearance, height, tolerance))
+                    sand[k].extend(_layer_solid(xs, ys, base, top, clearance, height, tolerance, k))
                 cumulative = top
             if mesh:
                 upper_mesh = _sand_mesh(xs, ys, upper, height + clearance)
