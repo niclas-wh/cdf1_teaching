@@ -636,13 +636,15 @@ def _path_distances(points, path):
     return distances
 
 
-@lru_cache(maxsize=2)
-def _prepare(length, width, height, slope, fill, sources, mesh, rounding=3):
+@lru_cache(maxsize=16)
+def _prepare(length, width, height, slope, fill, sources, mesh, rounding=3, grid=None):
     """Prepare height field computation parameters.
     
-    Returns (xs, ys, weights, kernels) for use in buried_sand.
+    Returns (xs, ys, weights, kernels) for use in buried_sand. ``grid``
+    optionally supplies the sources that define a lattice shared by several
+    steps; the kernels always use ``sources``.
     """
-    xs, ys = lattice(length, width, sources, mesh)
+    xs, ys = lattice(length, width, sources if grid is None else grid, mesh)
     points, weights = _weights(xs, ys)
     kernels = []
     if fill:
@@ -668,7 +670,7 @@ def _prepare(length, width, height, slope, fill, sources, mesh, rounding=3):
 
 
 def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_size=0,
-                crater=10, rounding=3, profiles=None):
+                crater=10, rounding=3, profiles=None, base=None, grid_sources=None):
     """Return (xs, ys, lower thicknesses, upper thicknesses, transferred volume).
     
     Compute the sand distribution in both chambers using a height field model.
@@ -685,20 +687,27 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         crater: Crater strength parameter (0-10)
         rounding: Rounding parameter for peaks (0-10)
         profiles: Optional dict to receive profile information
+        base: Optional lower sand surface (heights above the floor per grid
+            point) that the new sand is poured onto; requires grid_sources
+        grid_sources: Sources defining a lattice shared by several steps
         
     Returns:
         xs: X-coordinates of the grid
         ys: Y-coordinates of the grid
-        lower: Lower chamber sand thicknesses at each grid point
+        lower: Lower chamber sand heights at each grid point (including base)
         upper: Upper chamber sand thicknesses at each grid point
         transferred: Volume of sand transferred to the lower chamber
     """
     fill = volume / (length * width)
     xs, ys, weights, kernels = _prepare(
         length, width, height, slope, fill, tuple(sources), mesh_size, rounding,
+        None if grid_sources is None else tuple(grid_sources),
     )
     strength = crater / 10
-    lower = [0.0] * len(weights)
+    floor = [0.0] * len(weights) if base is None else [float(v) for v in base]
+    if len(floor) != len(weights):
+        raise ValueError("Der vorhandene Sand passt nicht zum Berechnungsraster.")
+    lower = list(floor)
     if not kernels or not time:
         if profiles is not None:
             profiles.update(peaks=(), lower_peaks=(), rims=(), crowns=())
@@ -718,9 +727,10 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         return math.fsum(w * v for w, v in zip(weights, values))
 
     transferred = integrate(cut)
+    floor_volume = integrate(floor)
     if transferred:
         def lower_field(factor):
-            values = [0.0] * len(weights)
+            values = list(floor)
             for amplitude, (_, _, rim, distances, _, crown, padding) in zip(peaks, kernels):
                 peak = amplitude * factor
                 r = min(rim, 0.5 * peak) if strength else 0.0
@@ -746,16 +756,20 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         left, right = 0.0, 1.0
         low, lv = lower, 0.0
         high = lower_field(right)
-        hv = integrate(high)
+        hv = integrate(high) - floor_volume
+        doublings = 0
         while hv < transferred and not math.isclose(hv, transferred, rel_tol=1e-14):
+            doublings += 1
+            if doublings > 64:
+                raise RuntimeError("Der Sand passt nicht mehr in die untere Box.")
             left, low, lv = right, high, hv
             right *= 2
             high = lower_field(right)
-            hv = integrate(high)
+            hv = integrate(high) - floor_volume
         for _ in range(11):
             mid = (left + right) / 2
             values = lower_field(mid)
-            amount = integrate(values)
+            amount = integrate(values) - floor_volume
             if amount < transferred:
                 left, low, lv = mid, values, amount
             else:
@@ -776,23 +790,25 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         )
     # Open a minute clearance in the mesh at grid edges at exactly zero.
     if transferred:
+        # Work on the new layer only; with base=None this is the whole pile.
+        delta = [max(0.0, v - f) for v, f in zip(lower, floor)]
         faces = tuple(triangles(xs, ys))
         while True:
             edges = set()
             pinches = set()
             for a, b, c in faces:
-                if sum(lower[i] > 0 for i in (a, b, c)) != 1:
+                if sum(delta[i] > 0 for i in (a, b, c)) != 1:
                     continue
-                edge = tuple(sorted(i for i in (a, b, c) if lower[i] == 0))
+                edge = tuple(sorted(i for i in (a, b, c) if delta[i] == 0))
                 if edge in edges:
                     pinches.add(edge[0])
                 edges.add(edge)
             if not pinches:
                 break
             for i in pinches:
-                lower[i] = height * 1e-7
-        correction = transferred / integrate(lower)
-        lower = [v * correction for v in lower]
+                delta[i] = height * 1e-7
+        correction = transferred / integrate(delta)
+        lower = [f + v * correction for f, v in zip(floor, delta)]
     return xs, ys, lower, [fill - d for d in cut], transferred
 
 
