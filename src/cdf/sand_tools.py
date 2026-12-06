@@ -4,7 +4,6 @@ Provides:
 - Box and separator geometry creation
 - Opening layout and cutting logic
 - Height-field modeling for sand distribution
-- Analytic sand solid (Brep) generation
 
 All geometry is document-independent: the caller owns colors and materials.
 """
@@ -27,11 +26,6 @@ _MAX_SLOT_SEGMENTS = 512
 # =============================================================================
 # Box and Opening Geometry
 # =============================================================================
-
-class _GeometryError(RuntimeError):
-    """Base exception for geometry creation failures."""
-    pass
-
 
 def _positive(value, name, minimum=0.0):
     """Validate that a value is finite and positive."""
@@ -153,7 +147,7 @@ def _find_geometry(guid, doc=None):
     except Exception:
         geometry = None
     if geometry is None:
-        raise ValueError("cut_geo verweist auf ein nicht gefundenes Rhino-Objekt.")
+        raise ValueError("cut_geos refers to a Rhino object that was not found.")
     return geometry
 
 
@@ -180,7 +174,7 @@ def _custom_items(value, doc=None):
         if unwrapped is None or unwrapped is value or type(unwrapped) is type(value):
             unwrapped = getattr(value, "Value", None)
         if unwrapped is None or unwrapped is value or type(unwrapped) is type(value):
-            raise ValueError("cut_geo konnte nicht als Rhino-Punkt oder -Kurve gelesen werden.")
+            raise ValueError("cut_geos could not be read as a Rhino point or curve.")
         yield from _custom_items(unwrapped, doc)
     elif hasattr(value, "Geometry"):
         geometry = value.Geometry
@@ -191,12 +185,12 @@ def _custom_items(value, doc=None):
         try:
             iterator = iter(value)
         except TypeError:
-            raise ValueError("cut_geo erwartet Rhino-Punkte oder -Kurven.") from None
+            raise ValueError("cut_geos expects Rhino points or curves.") from None
         for item in iterator:
             yield from _custom_items(item, doc)
         return
     else:
-        raise ValueError("cut_geo erwartet Rhino-Punkte oder -Kurven.")
+        raise ValueError("cut_geos expects Rhino points or curves.")
 
 
 def _inside(p, a, b, tol=0.0):
@@ -293,7 +287,7 @@ def _union(breps, tol, context):
                 result = rg.Brep.CreatePlanarBreps(Array[rg.Curve](outlines), tol)
                 if result is not None and len(result) and all(part.IsValid for part in result):
                     return list(result)
-    raise RuntimeError(f"Rhino konnte {context} nicht vereinigen ({len(breps)} Teilflächen).")
+    raise RuntimeError(f"Rhino could not union {context} ({len(breps)} regions).")
 
 
 def _slot(curve, radius, tol, budget):
@@ -307,7 +301,7 @@ def _slot(curve, radius, tol, budget):
     if not ok:
         raise RuntimeError("Could not get custom centerline segments")
     if polyline.Count - 1 > budget:
-        raise ValueError("Eine Kurve in cut_geo hat mehr als {} Segmente.".format(_MAX_SLOT_SEGMENTS))
+        raise ValueError("A curve in cut_geos has more than {} segments.".format(_MAX_SLOT_SEGMENTS))
     capsules = []
     start = polyline[0]
     points = [start]
@@ -320,7 +314,7 @@ def _slot(curve, radius, tol, budget):
     if not capsules:
         capsules = _planar(_disk(start, radius), tol)
     path = tuple((p.X, p.Y) for p in points)
-    return _union(capsules, tol, "die Segmente des Kurvenschlitzes"), polyline.Count - 1, path
+    return _union(capsules, tol, "the segments of the curve slot"), polyline.Count - 1, path
 
 
 def _area(breps):
@@ -532,10 +526,10 @@ def _openings_xy(layout, param_1, param_2, cut_geo, hole_size, seed,
             pieces.append((piece, area, cut_radius, path))
     if not cutters:
         if custom:
-            raise ValueError("cut_geo hat keinen schneidbaren Abschnitt innerhalb der Lochplatte.")
+            raise ValueError("cut_geos has no cuttable part inside the perforated plate.")
         return [], [], [plate]
     # Grid/random cuts are already separated. Custom cuts can overlap or nest.
-    removed = _union(cutters, tol, "die benutzerdefinierten Öffnungen") if custom else cutters
+    removed = _union(cutters, tol, "the custom openings") if custom else cutters
     removed_area = _area(removed)
     full_area = 4 * a * b
     # Area integration of trimmed planar Breps is only accurate to ~1e-6 relative.
@@ -553,7 +547,7 @@ def _openings_xy(layout, param_1, param_2, cut_geo, hole_size, seed,
     if abs(floor_area + removed_area - full_area) > area_epsilon:
         raise RuntimeError(
             "Separator and opening areas do not add up to the footprint "
-            f"(Platte {floor_area:.6g} + Öffnungen {removed_area:.6g} ≠ {full_area:.6g})"
+            f"(plate {floor_area:.6g} + openings {removed_area:.6g} != {full_area:.6g})"
         )
     outlines = [loop.To3dCurve() for brep in removed for loop in brep.Loops]
     if not outlines or any(c is None or not c.IsValid or not c.IsClosed for c in outlines):
@@ -569,7 +563,7 @@ def openings(layout, param_1, param_2, cut_geo, hole_size, seed,
     local = []
     for item in _custom_items(cut_geo, doc):
         if not item.IsValid:
-            raise ValueError("cut_geo enthält ungültige Geometrie.")
+            raise ValueError("cut_geos contains invalid geometry.")
         if isinstance(item, rg.Curve):
             bounds = item.GetBoundingBox(True)
             z_min, z_max = bounds.Min.Z, bounds.Max.Z
@@ -577,13 +571,13 @@ def openings(layout, param_1, param_2, cut_geo, hole_size, seed,
             z_min = z_max = item.Z
         if not any(z - z_tolerance <= z_min <= z_max <= z + z_tolerance for z in (height, 0)):
             raise ValueError(
-                f"cut_geo muss innerhalb von 0,1 m um z={height:g} oder z=0 liegen "
-                f"(gemessen: z={z_min:g} bis {z_max:g})."
+                f"cut_geos must lie within 0.1 m of z={height:g} or z=0 "
+                f"(measured: z={z_min:g} to {z_max:g})."
             )
         if isinstance(item, rg.Curve):
             item = rg.Curve.ProjectToPlane(item, rg.Plane.WorldXY)
             if item is None or not item.IsValid:
-                raise RuntimeError("cut_geo konnte nicht auf die Schnittebene projiziert werden.")
+                raise RuntimeError("cut_geos could not be projected onto the cutting plane.")
         else:
             item = _point(item.X, item.Y)
         local.append(item)
@@ -630,7 +624,7 @@ def _item_key(item):
 LINE_GAP = 0.3
 
 
-def lattice(length, width, sources, mesh=0):
+def lattice(length, width, sources, resolution=0):
     """Grid lattice for the height field: (x coordinates, y coordinates).
 
     The regular lines (64 to 256 cells along the longer side) come first.
@@ -640,7 +634,7 @@ def lattice(length, width, sources, mesh=0):
     no existing line - regular or created before - lies within LINE_GAP of
     the regular cell width of that axis; otherwise it is left out.
     """
-    step = max(length, width) / round(64 + 1.92 * mesh ** 2)
+    step = max(length, width) / round(64 + 1.92 * resolution ** 2)
     nx = max(12, math.ceil(length / step))
     ny = max(12, math.ceil(width / step))
 
@@ -715,9 +709,9 @@ def _weights(xs, ys):
 
 
 @lru_cache(maxsize=8)
-def _grid(length, width, sources, mesh):
+def _grid(length, width, sources, resolution):
     """Lattice and integration weights; shared by all steps on one grid."""
-    xs, ys = lattice(length, width, sources, mesh)
+    xs, ys = lattice(length, width, sources, resolution)
     return xs, ys, _weights(xs, ys)
 
 
@@ -831,7 +825,7 @@ class _Near:
 
 
 @lru_cache(maxsize=16)
-def _prepare(length, width, height, slope, fill, sources, mesh, rounding=3, grid=None):
+def _prepare(length, width, height, slope, fill, sources, resolution, rounding=3, grid=None):
     """Prepare height field computation parameters.
 
     Returns (xs, ys, weights, kernels) for use in buried_sand. ``grid``
@@ -840,7 +834,7 @@ def _prepare(length, width, height, slope, fill, sources, mesh, rounding=3, grid
     points within reach of its source (see ``_Near``); the upper relief is a
     pair of lists (indices, reliefs).
     """
-    xs, ys, weights = _grid(length, width, sources if grid is None else grid, mesh)
+    xs, ys, weights = _grid(length, width, sources if grid is None else grid, resolution)
     kernels = []
     if fill:
         grid_diagonal = math.hypot(max(b - a for a, b in zip(xs, xs[1:])),
@@ -901,8 +895,8 @@ def _pinches(delta, nx, ny):
     return pinches
 
 
-def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_size=0,
-                crater=10, rounding=3, profiles=None, base=None, grid_sources=None):
+def buried_sand(length, width, height, slope, volume, time, sources, *, resolution=0,
+                crater=10, rounding=3, base=None, grid_sources=None):
     """Return (xs, ys, lower thicknesses, upper thicknesses, transferred volume).
     
     Compute the sand distribution in both chambers using a height field model.
@@ -915,10 +909,9 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         volume: Initial sand volume in the upper chamber
         time: Normalized drain time, 0 (all sand above) to 1 (fully drained)
         sources: List of source tuples (x, y, radius, [path], [flow_radius])
-        mesh_size: Mesh resolution parameter (0-10)
+        resolution: Grid resolution parameter (0-10)
         crater: Crater strength parameter (0-10)
         rounding: Rounding parameter for peaks (0-10)
-        profiles: Optional dict to receive profile information
         base: Optional lower sand surface (heights above the floor per grid
             point) that the new sand is poured onto; requires grid_sources
         grid_sources: Sources defining a lattice shared by several steps
@@ -932,17 +925,15 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
     """
     fill = volume / (length * width)
     xs, ys, weights, kernels = _prepare(
-        length, width, height, slope, fill, tuple(sources), mesh_size, rounding,
+        length, width, height, slope, fill, tuple(sources), resolution, rounding,
         None if grid_sources is None else tuple(grid_sources),
     )
     strength = crater / 10
     floor = [0.0] * len(weights) if base is None else [float(v) for v in base]
     if len(floor) != len(weights):
-        raise ValueError("Der vorhandene Sand passt nicht zum Berechnungsraster.")
+        raise ValueError("The existing sand does not match the computation grid.")
     lower = list(floor)
     if not kernels or not time:
-        if profiles is not None:
-            profiles.update(peaks=(), lower_peaks=(), rims=(), crowns=())
         return xs, ys, lower, [fill] * len(weights), 0.0
 
     # Normalize time: 1 is the moment the slowest aperture has fully drained.
@@ -1014,7 +1005,7 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         while hv < transferred and not math.isclose(hv, transferred, rel_tol=1e-14):
             doublings += 1
             if doublings > 64:
-                raise RuntimeError("Der Sand passt nicht mehr in die untere Box.")
+                raise RuntimeError("The sand no longer fits into the lower box.")
             left, low, lv = right, high, hv
             right *= 2
             high = lower_field(right)
@@ -1030,17 +1021,6 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         fraction = (transferred - lv) / (hv - lv) if hv > lv else 1.0
         fraction = max(0.0, min(1.0, fraction))
         lower = [a + fraction * (b - a) for a, b in zip(low, high)]
-        factor = left + fraction * (right - left)
-    else:
-        factor = 0.0
-    if profiles is not None:
-        lower_peaks = [peak * factor for peak in peaks]
-        profiles.update(
-            peaks=peaks, lower_peaks=lower_peaks,
-            rims=[min(k[2], 0.5 * p) if strength else 0.0
-                  for k, p in zip(kernels, lower_peaks)],
-            crowns=[k[5] for k in kernels],
-        )
     # Open a minute clearance in the mesh at grid edges at exactly zero.
     if transferred:
         # Work on the new layer only; with base=None this is the whole pile.
@@ -1054,378 +1034,3 @@ def buried_sand(length, width, height, slope, volume, time, sources, *, mesh_siz
         correction = transferred / integrate(delta)
         lower = [f + v * correction for f, v in zip(floor, delta)]
     return xs, ys, lower, [fill - d for d in cut], transferred
-
-
-# =============================================================================
-# Analytic Sand Solids
-# =============================================================================
-
-def _solids(result, operation):
-    """Validate and return solid Breps from a Rhino operation."""
-    if result is None:
-        raise _GeometryError("Rhino failed to {} sand solids.".format(operation))
-    parts = list(result)
-    for part in parts:
-        if not part.IsValid or not part.IsSolid:
-            raise _GeometryError("Rhino returned an invalid or open Brep: {}.".format(operation))
-        if part.SolidOrientation == rg.BrepSolidOrientation.Inward:
-            part.Flip()
-    return parts
-
-
-def _revolve(x, y, spans, tolerance):
-    """Revolve exact line/Bezier spans, capping only the outermost ring."""
-    origin = rg.Point3d(x, y, spans[0][0][1])
-    axis = rg.Line(origin, rg.Point3d(x, y, origin.Z + 1.0))
-    faces = []
-    for index, span in enumerate(spans):
-        is_arc = span[0] == "arc"
-        points = [rg.Point3d(x + d, y, z) for d, z in (span[1:] if is_arc else span)]
-        if is_arc:
-            curve = rg.ArcCurve(rg.Arc(*points))
-        elif len(points) == 2:
-            curve = rg.LineCurve(*points)
-        else:
-            curve = rg.BezierCurve(points).ToNurbsCurve()
-        surface = rg.RevSurface.Create(curve, axis)
-        face = (None if surface is None else
-                rg.Brep.CreateFromRevSurface(surface, False, index == len(spans) - 1))
-        if face is None:
-            raise _GeometryError("Rhino failed to revolve a sand profile.")
-        faces.append(face)
-    result = faces if len(faces) == 1 else rg.Brep.JoinBreps(faces, tolerance)
-    parts = _solids(result, "close the revolved profile")
-    if len(parts) != 1:
-        raise _GeometryError("Expected one closed Brep per revolved sand profile.")
-    return parts[0]
-
-
-def _rounded_spans(z, sign, rise, slope, crown, offset):
-    """Build z + sign * relief out to the plane z + sign * rise."""
-    if not crown:
-        return [((0.0, z), (rise / slope, z + sign * rise))]
-    q = min(crown, math.sqrt(2 * crown * (rise - offset)))
-    d = q / slope
-    start = z + sign * offset
-    end = z + sign * (offset + 0.5 * q * (q / crown))
-    spans = [((0.0, start), (d / 2, start), (d, end))]
-    if q == crown and rise > offset + crown / 2:
-        spans.append(((d, end), ((rise + crown / 2 - offset) / slope, z + sign * rise)))
-    return spans
-
-
-def _lower_spans(z, base, slope, rim, crown, strength):
-    """Build lower profile spans with optional rim blending."""
-    if not rim:
-        return _rounded_spans(z, -1, z - base, slope, crown, crown / 2)
-    d = rim / slope
-    blend = (1 + strength) / 2
-    center, edge = z - (0.5 + blend) * rim, z - rim
-    return [((0.0, center), (d / 3, center), (2 * d / 3, edge + rim / 3), (d, edge)),
-            ((d, edge), ((z - base) / slope, base))]
-
-
-def _mouth_arc(plane, slope, sharp_radius, radius):
-    """Circular section tangent to the top plane and the funnel flank."""
-    angle = math.atan(slope)
-    center_r = sharp_radius + radius * math.tan(angle / 2)
-    center_z = plane - radius
-
-    def point(a):
-        return center_r - radius * math.sin(a), center_z + radius * math.cos(a)
-
-    return ("arc", point(angle), point(angle / 2), (center_r, plane))
-
-
-def _mouth_spans(top, peak, slope, crown, margin, tolerance):
-    """Build upper mouth profile spans."""
-    drop_per_radius = 2 * math.sin(math.atan(slope) / 2) ** 2
-    radius = min(crown / slope ** 2, 0.9 * max(0, peak - crown / 2) / drop_per_radius)
-    if radius <= tolerance or radius * drop_per_radius <= tolerance:
-        return _rounded_spans(top - peak, 1, peak + margin, slope, crown, 0.0)
-    # Lift the lip slightly above the fill plane so the arc crosses it at
-    # angle / 3 instead of touching it: a tangent circle on the top face makes
-    # the Boolean fail once it reaches a wall or a neighbouring funnel.
-    lift = radius * (1 - math.cos(math.atan(slope) / 3))
-    sharp = (peak + crown / 2 + lift) / slope
-    arc = _mouth_arc(top + lift, slope, sharp, radius)
-    spans = _rounded_spans(top - peak, 1, arc[1][1] - (top - peak), slope, crown, 0.0)
-    spans[-1] = (*spans[-1][:-1], arc[1])
-    return [*spans, arc, (arc[-1], (arc[-1][0], top + lift + margin))]
-
-
-def _box(length, width, bottom, top):
-    """Create a bounding box Brep."""
-    return rg.BoundingBox(rg.Point3d(-length / 2, -width / 2, bottom),
-                          rg.Point3d(length / 2, width / 2, top)).ToBrep()
-
-
-def _volume(parts):
-    """Calculate the total volume of a list of Breps."""
-    volumes = []
-    for part in parts:
-        props = rg.VolumeMassProperties.Compute(part)
-        if props is None:
-            raise _GeometryError("Rhino failed to measure a sand solid.")
-        try:
-            volumes.append(props.Volume)
-        finally:
-            props.Dispose()
-    return math.fsum(volumes)
-
-
-def _fit_lower(build, target, allowance, *, steps=12):
-    """Fit a shared scale on lower peaks, reevaluating the rim/crown clamps.
-
-    Every trial unites all piles with Booleans, so trials are expensive.
-    Pile volumes grow about like scale ** 3 (cones), less where piles merge
-    or reach the walls: each trial scale follows a power law through the last
-    two trials (a secant on logarithmic scales, exponent 0.5-6), kept inside
-    the bracket of scales known to give too little / too much sand. Returns
-    the first build within ``allowance``, otherwise the best one (at most
-    6 + steps trials, as before).
-    """
-    best = build(1.0)
-    amount = _volume(best)
-    error = abs(amount - target)
-    if error <= allowance:
-        return best
-
-    low = (1.0, amount) if amount < target else (0.0, 0.0)
-    high = (1.0, amount) if amount > target else None
-    scale, previous, power = 1.0, None, 3.0
-    try:
-        for _ in range(6 + steps):
-            if previous is not None and min(amount, previous[1]) > 0 and amount != previous[1]:
-                estimate = math.log(amount / previous[1]) / math.log(scale / previous[0])
-                if math.isfinite(estimate) and estimate > 0:
-                    power = min(6.0, max(0.5, estimate))
-            if amount > 0:
-                trial = scale * (target / amount) ** (1 / power)
-            else:
-                trial = 2 * scale
-            if high is None:
-                trial = min(max(trial, 1.05 * low[0]), 4 * max(scale, low[0]))
-            elif not low[0] < trial < high[0]:
-                fraction = min(0.8, max(0.2, (target - low[1]) / (high[1] - low[1])))
-                trial = low[0] + (high[0] - low[0]) * fraction
-            parts = build(trial)
-            value = _volume(parts)
-            if abs(value - target) < error:
-                best, error = parts, abs(value - target)
-            if error <= allowance:
-                return best
-            if value < target:
-                if value == low[1] and value > 0 and high is None:
-                    return best  # Saturated lower chamber.
-                low = max(low, (trial, value))
-            elif high is None or trial < high[0]:
-                high = (trial, value)
-            previous, scale, amount = (scale, amount), trial, value
-    except _GeometryError:
-        # A trial can hit a near-tangent Boolean; retain the best valid geometry.
-        pass
-    return best
-
-
-def slot_profiles(sources, height, slope, fill, time, rounding):
-    """Generate profile information for slot sources.
-    
-    Returns a dict with peaks, lower_peaks, rims, and crowns.
-    """
-    stops, speeds, crowns = [], [], []
-    for source in sources:
-        radius = source[2]
-        flow = source[4] if len(source) > 3 else radius
-        crown = min(0.03 * fill, 0.20 * radius * slope) * (rounding / 3)
-        stops.append(fill + slope * radius - crown / 2)
-        speeds.append((3 * slope ** 2 * flow ** 2 * math.sqrt(height)) ** (1 / 3))
-        crowns.append(crown)
-    # Normalized time: 1 is the moment the slowest aperture has fully drained.
-    end = max((stop / speed for stop, speed in zip(stops, speeds)), default=0.0)
-    root_time = max(0.0, min(1.0, time)) ** (1 / 3) * end
-    peaks = [min(stop, root_time * speed) for stop, speed in zip(stops, speeds)]
-    return dict(peaks=peaks, lower_peaks=peaks, rims=(), crowns=crowns)
-
-
-def _section_ridge(rail, width, crest, rise, tolerance):
-    """Loft matching sections in planes normal to the open spline rail."""
-    stations = rail.DivideByCount(12, True)
-    if not stations or rail.IsClosed:
-        raise _GeometryError("section loft needs an open rail")
-    sections = []
-    for t in stations:
-        p, tangent = rail.PointAt(t), rail.TangentAt(t)
-        normal = rg.Vector3d(-tangent.Y, tangent.X, 0)
-        if not normal.Unitize():
-            raise _GeometryError("invalid rail tangent")
-        lift = rg.Vector3d(0, 0, rise)
-        sections.append((p - normal * width, p + normal * width,
-                         p + normal * crest + lift, p - normal * crest + lift))
-    # Uniform knots give all four rails the same parameter at each station.
-    rails = [rg.Curve.CreateInterpolatedCurve(
-        Array[rg.Point3d]([section[i] for section in sections]),
-        3, rg.CurveKnotStyle.Uniform,
-    ) for i in range(4)]
-    if any(rail is None or not rail.IsValid for rail in rails):
-        raise _GeometryError("could not interpolate section rails")
-    parts = []
-    for i in range(4):
-        surface = rg.NurbsSurface.CreateRuledSurface(rails[i], rails[(i + 1) % 4])
-        face = surface.ToBrep() if surface is not None else None
-        if face is None or not face.IsValid:
-            raise _GeometryError(f"ruled surface failed on side {i + 1}")
-        parts.append(face)
-    for section in (sections[0], sections[-1]):
-        cap = rg.Brep.CreateFromCornerPoints(*section, tolerance)
-        if cap is None or not cap.IsValid:
-            raise _GeometryError("section end cap failed")
-        parts.append(cap)
-    result = _solids(rg.Brep.JoinBreps(Array[rg.Brep](parts), tolerance), "join section ridge")
-    if len(result) != 1:
-        raise _GeometryError("section ridge did not join into one solid")
-    return result
-
-
-def _ridge(path, z, rise, half_width, tolerance, inverted=False):
-    """Create a ridge or trough along a path."""
-    points = [rg.Point3d(x, y, 0) for x, y in path]
-    if len(points) == 1:
-        x, y = path[0]
-        spans = _rounded_spans(z + (-rise if inverted else rise),
-                               1 if inverted else -1, rise, rise / half_width, 0, 0)
-        return [_revolve(x, y, spans, tolerance)]
-    rail = (rg.LineCurve(*points) if len(points) == 2 else
-            rg.Curve.CreateInterpolatedCurve(points, min(3, len(points) - 1)))
-    if rail is None or not rail.IsValid:
-        raise _GeometryError("Rhino could not construct the spline ridge rail.")
-    crest = min(half_width / 4, max(2 * tolerance, half_width / 100))
-    try:
-        parts = _section_ridge(rail, half_width, crest, rise, tolerance)
-    except _GeometryError as exc:
-        role = "upper trough" if inverted else "lower ridge"
-        raise _GeometryError(f"Could not build the {role}: {exc}") from exc
-    for part in parts:
-        if inverted:
-            part.Transform(rg.Transform.Mirror(rg.Point3d.Origin, rg.Vector3d.ZAxis))
-        part.Translate(0, 0, z)
-    return _solids(parts, "position the spline ridge")
-
-
-def _subtract_all(parts, cutters, tolerance):
-    """``parts`` minus all ``cutters``.
-
-    One Boolean with every cutter at once avoids re-intersecting an ever more
-    perforated solid for each cutter. If Rhino cannot do it in one call,
-    the cutters are subtracted one after the other as before.
-    """
-    if len(cutters) > 1:
-        try:
-            result = _solids(rg.Brep.CreateBooleanDifference(
-                Array[rg.Brep](parts), Array[rg.Brep](cutters), tolerance), "cut the upper fill")
-            if result:
-                return result
-        except _GeometryError:
-            pass
-    for cutter in cutters:
-        parts = [piece for part in parts for piece in _solids(
-            rg.Brep.CreateBooleanDifference(part, cutter, tolerance), "cut the upper fill")]
-        if not parts:
-            break
-    return parts
-
-
-def sand_solids(length, width, height, clearance, slope, fill, sources, peaks,
-                lower_peaks, rims, crowns, strength, tolerance, *, upper_parts=None):
-    """Return (closed Breps, actual upper cut volume), lower chamber first.
-
-    ``fill`` is the initial thickness above the separator. Peaks and crowns
-    are heights, not distances. ``rims`` is retained for caller compatibility;
-    the blended lower rim is recomputed from each hole radius and trial peak.
-    The returned volume is measured from the upper Breps; reconciliation with
-    the lower chamber is approximate and limited by capacity and Rhino Booleans.
-    ``upper_parts`` supplies a prebuilt upper field Brep for spline apertures,
-    bypassing the upper Boolean cuts while retaining the analytic lower piles.
-    Initial construction failures raise rather than returning mesh substitutes.
-    """
-    if min(length, width, height, slope, tolerance) <= 0 or fill < 0 or clearance < 0:
-        raise ValueError("Expected positive dimensions, slope and tolerance, and nonnegative fill and clearance.")
-    if not 0 <= strength <= 1:
-        raise ValueError("Expected strength between zero and one.")
-    if fill <= tolerance:
-        return [], 0.0
-
-    floor = height + clearance
-    top = floor + fill
-    margin = 8 * tolerance
-    upper = _solids([_box(length, width, floor, top)] if upper_parts is None else upper_parts,
-                    "build the upper fill")
-    peaks = tuple(peaks)
-    if not peaks:
-        return upper, 0.0
-    sources, lower_peaks, crowns = map(tuple, (sources, lower_peaks, crowns))
-    if any(len(values) != len(sources) for values in (peaks, lower_peaks, crowns)):
-        raise ValueError("Expected one upper peak, lower peak and crown per source.")
-    seen = set()
-    cutters = []
-    for source, peak, crown in zip(sources if upper_parts is None else (), peaks, crowns):
-        x, y, _ = source[:3]
-        key = (source, peak, crown)
-        if peak <= tolerance or key in seen:
-            continue
-        seen.add(key)
-        if len(source) > 3:
-            cutters.extend(_ridge(source[3], top + margin, peak + margin,
-                                  (peak + margin) / slope, tolerance, inverted=True))
-        else:
-            spans = _mouth_spans(top, peak, slope, crown, margin, tolerance)
-            cutters.append(_revolve(x, y, spans, tolerance))
-    if cutters:
-        upper = _subtract_all(upper, cutters, tolerance)
-    if not seen and upper_parts is None:
-        return upper, 0.0
-
-    area = length * width
-    target = min(area * fill, max(0.0, area * fill - _volume(upper)))
-    if not target or not any(peak > 0 for peak in lower_peaks):
-        return upper, target
-
-    clip = _box(length, width, clearance, floor)
-
-    def build(scale):
-        piles = []
-        seen_profiles = set()
-        for index, (source, peak, tip_crown) in enumerate(zip(sources, lower_peaks, crowns)):
-            x, y, radius = source[:3]
-            peak *= scale
-            if peak <= tolerance:
-                continue
-            if len(source) > 3:
-                base = clearance - margin * (index + 1)
-                rise = clearance + peak - base
-                piles.extend(_ridge(source[3], base, rise, rise / slope, tolerance))
-                continue
-            rim = min(slope * radius, peak / 2) if strength else 0.0
-            crown = 0.0 if strength else min(tip_crown, peak / 2)
-            key = (x, y, peak, rim, crown)
-            if key in seen_profiles:
-                continue
-            seen_profiles.add(key)
-            farthest = math.hypot(length / 2 + abs(x), width / 2 + abs(y))
-            if peak - max(slope * farthest, 1.5 * rim, crown) > height + margin:
-                return [_box(length, width, clearance, floor)]
-            z = clearance + peak
-            base = clearance - margin * (index + 1)
-            spans = _lower_spans(z, base, slope, rim, crown, strength)
-            piles.append(_revolve(x, y, spans, tolerance))
-        if not piles:
-            return []
-        if len(piles) > 1:
-            piles = _solids(rg.Brep.CreateBooleanUnion(piles, tolerance), "unite the lower piles")
-        return [piece for pile in piles for piece in _solids(
-            rg.Brep.CreateBooleanIntersection(pile, clip, tolerance), "clip the lower piles")]
-
-    has_slots = any(len(source) > 3 for source in sources)
-    lower = _fit_lower(build, target, max(target * 0.001, tolerance ** 3),
-                       steps=4 if has_slots else 12)
-    return lower + upper, target

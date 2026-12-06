@@ -5,12 +5,12 @@ In a Grasshopper Python 3 component (``cut_geos``: Tree Access, optional;
 accesses automatically)::
 
     from cdf import assignment_03 as sand
-    sand.experiment(
+    out = sand.experiment(
         layout, param_1, param_2, cut_geos, hole_size, seed, length, width,
         height, wall_height, angle, time, diameter, sand_heights,
-        mesh=mesh, mesh_size=mesh_size, crater=crater, rounding=rounding,
+        method=method, resolution=resolution, crater=crater, rounding=rounding,
         wall_color=wall_color, floor_color=floor_color, sand_colors=sand_colors,
-        steps=steps, step=step, distance=distance,
+        steps=steps, step=step, distance=distance, update=update,
         cache_id=str(ghenv.Component.InstanceGuid), ghenv=ghenv,
     )
     ghenv.Component.Hidden = True
@@ -19,7 +19,15 @@ The lower floor is at z=0, the perforated plate at z=height. Custom cuts
 within 0.1 m of the plate or World XY are projected onto the cutting plane.
 Use the "Rendered" display mode for transparent walls.
 
-``mesh`` switches between preview meshes (True) and solids (False).
+``method`` selects how the sand is shown: "Mesh" (exact preview meshes),
+"Brep" (solids) or "SubD" (smooth closed SubDs, see ``_sand_subd``).
+``experiment`` prints and returns a report for ``out``: the last run time of
+every method, kept between solutions (also when a solution fails), so the
+three methods can be compared.
+``update`` (Boolean Toggle, optional): True (or unconnected) rebuilds the
+geometry on every change of the other inputs; False leaves the geometry in
+the Rhino document untouched until it is set to True again, which then
+builds it from the current inputs.
 ``layout="none"`` disables layout holes; ``cut_geos`` supplement any layout.
 Branch N of ``cut_geos`` holds the cuts of step N. Closed circles are cut
 exactly as drawn, ignoring ``diameter`` and ``hole_size``; other curves
@@ -29,23 +37,28 @@ per step (a shorter list repeats its last height).
 ``wall_color``, ``floor_color`` and ``sand_colors`` (one colour per step,
 e.g. Colour Swatches, optional) set the layer and material colour of walls,
 floors and sand.
+Layers below CDF_SandPile: Lower_Box::Walls, ::Floor and ::Sand_k (the sand
+of step k in the lower box) and, per step k, Step_k::Walls_k, ::Floor_k
+(upper box and perforated plate) and ::Sand_k (the sand in its upper box).
+Hole outlines are not drawn; empty layers of earlier versions or removed
+steps are deleted.
 ``steps`` upper boxes stand in a row along Y (spacing width + ``distance``);
 ``step`` selects the box above the lower box; ``step = steps + 1`` moves all
 upper boxes past it. Each step pours its own sand layer onto the layers of
-the previous steps. With ``steps`` > 1 Brep mode
-always uses smooth height-field Breps; the Brep of a later layer also
-encloses the sand below it (no Booleans), meshes are exact layers.
-In Brep mode with spline cuts, both chambers are smooth single-valued NURBS
-height surfaces trimmed at their floor; the upper relief is negative
-(funnels below the fill plane).
-``mesh_size`` (0-10) raises the resolution from 64 to 256 base intervals
-along the longer side and also sets the control net density of these Breps.
+the previous steps. All methods use the same height field: Brep mode
+builds smooth single-valued NURBS height surfaces trimmed at their floor
+(the Brep of a later layer also encloses the sand below it, no Booleans;
+the upper relief is negative, funnels below the fill plane), meshes and
+SubDs are exact layers.
+``resolution`` (0-10) raises the grid from 64 to 256 base intervals along
+the longer side and also sets the control net density of these Breps and of
+the SubDs.
 Extra grid lines through hole centers and rim points are left out where a
 line already lies within ``sand_tools.LINE_GAP`` (10 %) of the cell width.
-Independent Breps are built in parallel threads (``PARALLEL_BREPS``).
+Independent Breps and SubDs are built in parallel threads (``PARALLEL_BREPS``).
 ``crater`` (0-10) controls the lower craters; at 0 the peaks are slightly
-rounded. ``rounding`` (0-10, default 3) controls the upper funnel tips, the
-lower peaks at ``crater=0`` and, in Brep mode, the funnel mouths.
+rounded. ``rounding`` (0-10, default 3) controls the upper funnel tips and
+the lower peaks at ``crater=0``.
 ``geometry`` and ``cache`` remain available for a single sand pile.
 
 ``angle`` is the angle of repose to the horizontal in degrees. ``diameter``,
@@ -57,9 +70,10 @@ circle. Additional fall height widens and deepens the crater.
 
 import math
 import os
-from functools import partial
+from functools import partial, wraps
 from itertools import chain, compress, count, repeat
 from operator import add, floordiv, gt, mod
+from time import perf_counter, strftime
 
 import Rhino
 import Rhino.Geometry as rg
@@ -69,7 +83,7 @@ from System import Array, Guid
 def _number(value, name):
     value = float(getattr(value, "Value", value))
     if not math.isfinite(value):
-        raise ValueError(f"{name} muss eine endliche Zahl sein.")
+        raise ValueError(f"{name} must be a finite number.")
     return value
 
 
@@ -95,7 +109,7 @@ def _color(value, name, default):
         rgb = rgb[1:]
     rgb = tuple(int(c) for c in rgb)
     if len(rgb) != 3 or not all(0 <= c <= 255 for c in rgb):
-        raise ValueError(f"{name} muss eine Farbe (z. B. Colour Swatch) sein.")
+        raise ValueError(f"{name} must be a colour (e.g. a Colour Swatch).")
     return rgb
 
 
@@ -110,7 +124,7 @@ def _crater_pile(radius, rim_radius, depth, slope, tolerance):
         rg.Point3d.Unset, rg.Point3d.Unset, rg.LoftType.Straight, False,
     )
     if loft is None or len(loft) != 1:
-        raise RuntimeError("Der Kegelstumpf konnte nicht erzeugt werden.")
+        raise RuntimeError("Could not create the truncated cone.")
 
     # Bezier handles give dz/dr = 0 at the axis and -slope at the rim.
     step = rim_radius / 3
@@ -125,14 +139,14 @@ def _crater_pile(radius, rim_radius, depth, slope, tolerance):
     axis = rg.Line(rg.Point3d.Origin, rg.Point3d(0, 0, 1))
     surface = rg.RevSurface.Create(profile, axis, 0, math.tau)
     if surface is None:
-        raise RuntimeError("Die Rotationsfläche der Mulde konnte nicht erzeugt werden.")
+        raise RuntimeError("Could not create the surface of revolution of the crater.")
 
     bowl = rg.Brep.CreateFromRevSurface(surface, False, False)
     if bowl is None:
-        raise RuntimeError("Die Mulde konnte nicht als Brep erzeugt werden.")
+        raise RuntimeError("Could not create the crater as a Brep.")
     joined = rg.Brep.JoinBreps(Array[rg.Brep]([loft[0], bowl]), tolerance)
     if joined is None or len(joined) != 1:
-        raise RuntimeError("Mulde und Kegelstumpf konnten nicht verbunden werden.")
+        raise RuntimeError("Could not join the crater and the truncated cone.")
     return joined[0].CapPlanarHoles(tolerance)
 
 
@@ -143,7 +157,7 @@ def geometry(diameter, height, angle, volume):
     angle = _number(angle, "angle")
     volume = _number(volume, "volume")
     if diameter < 0 or height < 0 or volume <= 0 or not 0 < angle < 90:
-        raise ValueError("diameter und height >= 0, volume > 0, 0 < angle < 90°.")
+        raise ValueError("diameter and height >= 0, volume > 0, 0 < angle < 90°.")
 
     hole_radius = diameter / 2
     hole = _circle(hole_radius, height) if diameter else rg.Point3d(0, 0, height)
@@ -172,27 +186,36 @@ def geometry(diameter, height, angle, volume):
         pile = _crater_pile(radius, rim_radius, depth, slope, tolerance)
 
     if pile is None or not pile.IsValid or not pile.IsSolid:
-        raise RuntimeError("Der Sandhaufen ist kein gültiger geschlossener Brep.")
+        raise RuntimeError("The sand pile is not a valid closed Brep.")
     if pile.SolidOrientation == rg.BrepSolidOrientation.Inward:
         pile.Flip()
     return hole, pile
 
 
+_ROOT = "CDF_SandPile"
+_OLD_ROOT = "CDF_Sandhaufen"  # German layer name of earlier versions
+
+
+def _english_root(doc):
+    """Rename the root layer of earlier versions in place.
+
+    Its old child layers are deleted once empty (``_remove_unused_layers``).
+    """
+    old = doc.Layers.FindByFullPath(_OLD_ROOT, -1)
+    if old >= 0 and doc.Layers.FindByFullPath(_ROOT, -1) < 0:
+        doc.Layers[old].Name = _ROOT
+
+
 def cache(diameter, height, angle, volume, *, cache_id="assignment03", doc=None, force=False):
-    """Sync the hole and sand pile with the layers in the Rhino document."""
+    """Sync the sand pile with the layer Pile::Sand in the Rhino document."""
     from . import layer
 
     doc = layer._document(doc)
-    hole, pile = geometry(diameter, height, angle, volume)
-    if isinstance(hole, rg.Point3d):
-        hole = rg.Point(hole)
-    palette = {
-        "hole": ("01_Loch", (0, 0, 0), 0, 0),
-        "sand": ("05_Sand_Matt", (207, 177, 126), 0, 0),
-    }
+    _english_root(doc)
+    _, pile = geometry(diameter, height, angle, volume)
+    palette = {"sand": ("Pile::Sand", (207, 177, 126), 0, 0)}
     return layer.cache_geometry(
-        {"hole": [hole], "sand": [pile]}, cache_id, doc=doc, force=force,
-        palette=palette, root="CDF_Sandhaufen",
+        {"sand": [pile]}, cache_id, doc=doc, force=force, palette=palette, root=_ROOT,
     )
 
 
@@ -398,6 +421,124 @@ def _sand_mesh(xs, ys, values, z, *, crease=True, base=None):
     return mesh
 
 
+def _subd_lists(xs, ys, values, z, thin, base=None):
+    """Vertices (flat x, y, z) and quads (flat a, b, c, d) of the control net
+    of a closed sand SubD of thickness ``values`` on ``base``.
+
+    Every grid cell with a wet corner (value > 0) gets a top and a bottom
+    quad; a regular quad grid gives bicubic patches without extraordinary
+    vertices. All nodes of these cells are at least ``thin`` thick, so top
+    and bottom never touch and the net is a manifold; cells that meet only
+    at a corner are joined by a neighbouring cell for the same reason.
+    Open cell edges get vertical side quads. The sides use their own vertex
+    copies at the same location, one set per box wall and one for the free
+    edges: these double edges become creases (rim of the top and of the
+    bottom, box corners), top and bottom stay smooth. Rows are handled as
+    bit masks (bit i = cell i) as in ``_mesh_lists``.
+    """
+    nx, ny = len(xs), len(ys)
+    cx, cy = nx - 1, ny - 1
+    full = (1 << cx) - 1
+    rows = [_row_bits(values[j * nx:(j + 1) * nx]) for j in range(ny)]
+    cells = [(rows[j] | rows[j] >> 1 | rows[j + 1] | rows[j + 1] >> 1) & full
+             for j in range(cy)]
+    # Node i of row j: NE = cells[j] bit i, NW = bit i - 1, SE / SW likewise
+    # in cells[j - 1]. Fill NW (resp. NE) where only NE + SW (NW + SE) have
+    # sand; filled cells can create new such nodes, so repeat until none.
+    changed = True
+    while changed:
+        changed = False
+        for j in range(1, cy):
+            above, below = cells[j], cells[j - 1]
+            ne_sw = above & below << 1 & ~(above << 1) & ~below & full
+            nw_se = above << 1 & below & ~above & ~(below << 1) & full
+            if ne_sw or nw_se:
+                cells[j] = above | ne_sw >> 1 | nw_se
+                changed = True
+
+    used, cell_nodes = [], []
+    for j in range(ny):
+        above = cells[j] if j < cy else 0
+        below = cells[j - 1] if j else 0
+        nodes = above | above << 1 | below | below << 1
+        if nodes:
+            used.extend(compress(range(j * nx, (j + 1) * nx), _flags(nodes, nx)))
+        if above:
+            cell_nodes.extend(compress(range(j * nx, j * nx + cx), _flags(above, cx)))
+    m = len(used)
+    slot = dict(zip(used, count()))
+    floors = (list(map(add, repeat(z), map(base.__getitem__, used))) if base is not None
+              else [z + 0.0] * m)
+    tops = list(map(add, floors, map(max, map(values.__getitem__, used), repeat(thin))))
+    px = list(map(xs.__getitem__, map(mod, used, repeat(nx))))
+    py = list(map(ys.__getitem__, map(floordiv, used, repeat(nx))))
+
+    # Top quad (a, b, c, d) counter-clockwise from above, bottom reversed.
+    corners = [list(map(slot.__getitem__, map(add, cell_nodes, repeat(offset))))
+               for offset in (0, 1, nx + 1, nx)]
+    faces = [0] * (8 * len(cell_nodes))
+    for k, corner in enumerate(corners):
+        faces[k::8] = corner
+        faces[7 - k::8] = list(map(add, corner, repeat(m)))
+
+    # Open edges u -> v with the sand on the left (seen from above), keyed by
+    # wall: 0 / 1 front / back, 2 / 3 left / right, 4 free edges in the box.
+    edges = []
+    for j in range(ny):
+        above = cells[j] if j < cy else 0
+        below = cells[j - 1] if j else 0
+        wall, row = 0 if j == 0 else 1 if j == cy else 4, j * nx
+        edges.extend((row + i, row + i + 1, wall) for i in _set_bits(above & ~below))
+        edges.extend((row + i + 1, row + i, wall) for i in _set_bits(below & ~above))
+    for j, right in enumerate(cells):
+        left, row, up = right << 1, j * nx, (j + 1) * nx
+        edges.extend((up + i, row + i, 2 if i == 0 else 4) for i in _set_bits(right & ~left))
+        edges.extend((row + i, up + i, 3 if i == cx else 4) for i in _set_bits(left & ~right))
+
+    coordinates = [0.0] * (6 * m)
+    coordinates[0::3] = px + px
+    coordinates[1::3] = py + py
+    coordinates[2::3] = tops + floors
+    sides = {}
+    for u, v, wall in edges:
+        quad = []
+        for node in (u, v):
+            key = (node, wall)
+            if key not in sides:
+                k = slot[node]
+                sides[key] = 2 * (m + len(sides))
+                coordinates += (px[k], py[k], tops[k], px[k], py[k], floors[k])
+            quad.append(sides[key])
+        (top_u, top_v), bottom_u, bottom_v = quad, quad[0] + 1, quad[1] + 1
+        # Outward side quad: bottom u -> bottom v -> top v -> top u.
+        faces += (bottom_u, bottom_v, top_v, top_u)
+    return coordinates, faces
+
+
+def _sand_subd(xs, ys, values, z, thin, *, base=None):
+    """Closed sand SubD of thickness ``values`` on top of ``base`` (default 0).
+
+    The control net of ``_subd_lists`` (one quad per grid cell) is turned
+    into a SubD in one native call; its double edges become creases. The
+    limit surface smooths the height field (peaks and funnel tips are
+    rounded) and, by the convex hull property, stays at least about
+    ``thin`` above its bottom, so a layer cannot pierce its base.
+    """
+    cutoff = 1e-6 * thin
+    values = [v if v > cutoff else 0.0 for v in values]
+    if not any(values):
+        return None
+    if min(values) == max(values) and (base is None or min(base) == max(base)):
+        # A flat block: one cell, every edge creased, i.e. an exact box.
+        floor = None if base is None else (base[0],) * 4
+        xs, ys, values, base = (xs[0], xs[-1]), (ys[0], ys[-1]), (values[0],) * 4, floor
+    mesh = _filled_mesh(*_subd_lists(xs, ys, values, z, thin, base))
+    subd = rg.SubD.CreateFromMesh(mesh, rg.SubDCreationOptions.InteriorCreases)
+    if subd is None or not subd.IsValid:
+        raise RuntimeError("Could not create the sand as a SubD.")
+    return subd
+
+
 def _net(xs, ys, heights, u_inner):
     """Flat x, y, z of the control net, u (along X) inner or v (along Y) inner."""
     nx, ny = len(xs), len(ys)
@@ -456,12 +597,12 @@ def _height_surface(xs, ys, heights):
         points = Array[rg.Point3d]([control(i, j) for i in range(nx) for j in range(ny)])
         surface = rg.NurbsSurface.CreateFromPoints(points, nx, ny, *degrees)
         if surface is None or surface.Points.CountU != nx or surface.Points.CountV != ny:
-            raise RuntimeError("Die glatte Sandfläche konnte nicht erzeugt werden.")
+            raise RuntimeError("Could not create the smooth sand surface.")
         for i in range(nx):
             for j in range(ny):
                 surface.Points.SetPoint(i, j, control(i, j))
     if not surface.IsValid:
-        raise RuntimeError("Die glatte Sandfläche konnte nicht erzeugt werden.")
+        raise RuntimeError("Could not create the smooth sand surface.")
     return surface
 
 
@@ -477,14 +618,14 @@ def _close_down(surface, bottom, tolerance):
         lower.Transform(projection)
         side = rg.NurbsSurface.CreateRuledSurface(edge, lower)
         if side is None:
-            raise RuntimeError("Die Seitenfläche des Sandes konnte nicht erzeugt werden.")
+            raise RuntimeError("Could not create a side face of the sand.")
         faces.append(side.ToBrep())
     joined = rg.Brep.JoinBreps(Array[rg.Brep](faces), tolerance)
     if joined is None or len(joined) != 1:
-        raise RuntimeError("Die glatte Sandhülle konnte nicht verbunden werden.")
+        raise RuntimeError("Could not join the smooth sand shell.")
     solid = joined[0].CapPlanarHoles(tolerance)
     if solid is None or not solid.IsValid or not solid.IsSolid:
-        raise RuntimeError("Die glatte Sandhülle konnte nicht geschlossen werden.")
+        raise RuntimeError("Could not close the smooth sand shell.")
     if solid.SolidOrientation == rg.BrepSolidOrientation.Inward:
         solid.Flip()
     return solid
@@ -518,7 +659,7 @@ def _trim_floor(solid, z, tolerance):
     repeated. Pieces that still fail but are thinner than ``_SLIVER``
     tolerances are invisible slivers and are left out.
     """
-    message = "Die Sandhülle konnte nicht am Boden beschnitten werden."
+    message = "Could not trim the sand shell at the floor."
     for lift in _TRIM_LIFTS:
         level = z + lift * tolerance
         # Plane trimming keeps the side opposite the normal: retain sand above.
@@ -532,12 +673,12 @@ def _trim_floor(solid, z, tolerance):
             if capped is not None:
                 result.append(capped)
             elif part.GetBoundingBox(True).Max.Z - level > _SLIVER * tolerance:
-                message = "Der beschnittene Sand ist kein geschlossener Brep."
+                message = "The trimmed sand is not a closed Brep."
                 break
         else:
             return result
-    raise RuntimeError(f"{message} (Ebene z={z:g}, auch um bis zu "
-                       f"{_TRIM_LIFTS[-1]} Toleranzen angehoben)")
+    raise RuntimeError(f"{message} (plane z={z:g}, also lifted by up to "
+                       f"{_TRIM_LIFTS[-1]} tolerances)")
 
 
 _SLIVER = 20
@@ -562,22 +703,43 @@ def _smooth_solid(xs, ys, values, z, limit, tolerance):
     return _trim_floor(solid, z, tolerance) if needs_trim else [solid]
 
 
-def _layer_solid(xs, ys, base, top, z, limit, tolerance, index):
+def _inset(coordinates, amount):
+    """Grid coordinates with both outer lines moved inward by ``amount``."""
+    coordinates = list(coordinates)
+    coordinates[0] += amount
+    coordinates[-1] -= amount
+    return coordinates
+
+
+def _layer_solid(xs, ys, base, top, z, limit, tolerance, index, inset=0.0, drop=0.0):
     """Closed Breps for the sand layer of step ``index`` between ``base`` and ``top``.
 
     Both are heights above the floor ``z`` on the same grid. Booleans between
     dense NURBS height fields with many piles are unreliable, so the layer is
     built as the smooth surface of all sand up to this step, closed at the
-    floor. Where this layer is dry its surface is lowered by index * 8 * tol,
+    floor. Where this layer is dry its surface is lowered by index * 8 * tol + drop,
     so the older layers stay visible there and newer layers lie below older
     ones. The Brep therefore contains the older sand beneath it as well.
+
+    Its sides would lie on the sides of the older layers (same walls, from
+    the floor up) and flicker against them. So the outer grid lines of a
+    later layer are moved ``inset`` inward: at the walls the older layers
+    cover the lower part, the new layer only shows above them. The control
+    net keeps its size, so this costs no time.
+
+    In the same way ``drop`` lowers the dry parts further: 8 * tol alone is
+    too close to the older surface for the depth buffer, so the new layer
+    would shimmer through there. ``drop`` also covers the rise of the
+    surface next to the walls caused by the inset.
     """
     delta = [t - b for t, b in zip(top, base)]
     if not delta or max(delta) <= tolerance:
         return []
     if index == 1:
         return _smooth_solid(xs, ys, top, z, limit, tolerance)
-    margin = 8 * tolerance * index
+    if inset:
+        xs, ys = _inset(xs, inset), _inset(ys, inset)
+    margin = 8 * tolerance * index + drop
     peak = max(delta)
     heights = [z + t - margin * (1 - max(0.0, d) / peak) for t, d in zip(top, delta)]
     surface = _height_surface(xs, ys, heights)
@@ -615,6 +777,10 @@ def _build_all(jobs, *, parallel):
 
 PARALLEL_BREPS = True
 
+# Brep layers: dry parts of a later layer sink this many clearances per
+# layer below the older sand (raise it if the newer layer still shimmers).
+LAYER_DROP = 33
+
 
 _SAND_COLOR = (201, 169, 118)
 
@@ -641,7 +807,7 @@ def _step_access(ghenv):
         wanted = _STEP_ACCESS.get(param.NickName or "")
         if wanted is not None and param.Access != getattr(access, wanted):
             param.Access = getattr(access, wanted)
-            changed.append(f"{param.NickName} → {wanted.capitalize()} Access")
+            changed.append(f"{param.NickName} -> {wanted.capitalize()} Access")
     if not changed:
         return
     document = component.OnPingDocument()
@@ -650,8 +816,8 @@ def _step_access(ghenv):
             1, Grasshopper.Kernel.GH_Document.GH_ScheduleDelegate(
                 lambda _: component.ExpireSolution(False)),
         )
-    raise ValueError(f"Zugriff umgestellt ({', '.join(changed)}); "
-                     "die Berechnung startet neu.")
+    raise ValueError(f"Input access changed ({', '.join(changed)}); "
+                     "the solution restarts.")
 
 
 def _unwrap(value):
@@ -697,28 +863,49 @@ def _step_heights(value, steps, height):
     """Initial sand height in the upper box per step; the last one repeats."""
     entries = _per_step(value)
     if not entries:
-        raise ValueError("sand_heights braucht mindestens eine Höhe.")
+        raise ValueError("sand_heights needs at least one height.")
     if any(_unwrap(entry) is None for entry in entries):
-        raise ValueError("sand_heights enthält leere Einträge.")
+        raise ValueError("sand_heights contains empty entries.")
     heights = [_number(entry, "sand_heights") for entry in entries]
     heights += heights[-1:] * (steps - len(heights))
     heights = heights[:steps]
     if min(heights) < 0 or max(heights) > height:
-        raise ValueError(f"sand_heights müssen zwischen 0 und height ({height:g}) liegen.")
+        raise ValueError(f"sand_heights must lie between 0 and height ({height:g}).")
     if math.fsum(heights) > height:
-        raise ValueError(f"Der Sand aller steps (Summe der sand_heights = "
-                         f"{math.fsum(heights):g}) muss in die untere Box "
-                         f"(height = {height:g}) passen.")
+        raise ValueError(f"The sand of all steps (sum of sand_heights = "
+                         f"{math.fsum(heights):g}) must fit into the lower box "
+                         f"(height = {height:g}).")
     return heights
 
 
-def _sand_key(k):
-    return "sand" if k == 1 else f"sand_{k}"
+def _add_layer(groups, palette, key, name, shapes, color, shine=0, reflection=0):
+    """Add the layer ``name`` (path below the root) with its shapes."""
+    groups[key] = shapes
+    palette[key] = (name, color, shine, reflection)
 
 
-def _sand_layer(k):
-    # Child layers are matched by their 3-character prefix: keep them unique.
-    return "05_Sand_Matt" if k == 1 else f"{4 + k:02d}_Sand_Matt_{k}"
+def _remove_unused_layers(doc, root, names):
+    """Delete empty layers below ``root`` that ``names`` no longer use.
+
+    These are the layers of earlier versions (01_Hole, 03_Floors, ...) and
+    of steps that no longer exist. Layers with objects or sublayers are kept
+    (Rhino refuses to delete a layer with objects or the current layer), so
+    the user's own geometry is never removed.
+    """
+    keep = set()
+    for name in names:
+        parts = name.split("::")
+        keep.update("::".join((root, *parts[:i])) for i in range(1, len(parts) + 1))
+    prefix = root + "::"
+    unused = [item for item in doc.Layers
+              if not item.IsDeleted and item.FullPath.startswith(prefix)
+              and item.FullPath not in keep]
+    # Deepest first, so a parent is empty once its sublayers are gone.
+    for item in sorted(unused, key=lambda item: item.FullPath.count("::"), reverse=True):
+        children = item.GetChildren()
+        if children and any(not child.IsDeleted for child in children):
+            continue
+        doc.Layers.Delete(item.Index, True)
 
 
 def _shift(shapes, dy):
@@ -726,31 +913,51 @@ def _shift(shapes, dy):
     if dy:
         for shape in shapes:
             if not shape.Translate(rg.Vector3d(0, dy, 0)):
-                raise RuntimeError("Eine obere Box konnte nicht verschoben werden.")
+                raise RuntimeError("Could not move an upper box.")
     return shapes
 
 
-def experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, width,
+def _mode(value):
+    """Display method "mesh", "brep" or "subd" of the ``method`` input."""
+    value = getattr(value, "Value", value)
+    if isinstance(value, bool):  # older definitions with a Boolean Toggle
+        return "mesh" if value else "brep"
+    mode = str(value).strip().lower()
+    if mode not in ("mesh", "brep", "subd"):
+        raise ValueError(f'method must be "Mesh", "Brep" or "SubD" (got {value!r}).')
+    return mode
+
+
+def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, width,
                height, wall_height, angle, time, diameter, sand_heights, *,
-               mesh=True, mesh_size=0, crater=10, rounding=3,
+               method="Mesh", resolution=0, crater=10, rounding=3,
                wall_color=None, floor_color=None, sand_colors=None,
                steps=1, step=1, distance=0,
-               cache_id="assignment03", doc=None, force=False, ghenv=None):
-    """Cache the chambers in the Rhino document; nothing is returned.
+               cache_id="assignment03", doc=None, force=False, ghenv=None, update=True):
+    """Cache the chambers in the Rhino document; print and return a report.
+
+    The run time is measured from the checked inputs to the synchronized
+    Rhino document (sand field, geometry of the chosen ``method`` and
+    document update). The report (see ``_report``) shows it together with
+    the last time of each method; it is kept per ``cache_id`` in
+    ``scriptcontext.sticky`` and printed again if a later solution fails.
 
     The separator is at z=height, chambers run from z=0 to z=2*height.
     Custom apertures supplement the layout. ``time`` is normalized and clamped
     to 0-1: at 0 all sand of the current step is in its upper box, at 1 it has
     fully drained. Walls can be shorter than the sand envelope.
     ``wall_color``, ``floor_color`` and ``sand_colors`` set layer and
-    material colours; empty inputs keep the defaults.
+    material colours; empty inputs keep the defaults. ``method`` is "Mesh",
+    "Brep" or "SubD" (case is ignored; a Boolean Toggle still selects Mesh
+    for True and Brep for False), ``resolution`` (0-10) the grid density.
 
     ``steps`` upper boxes stand in a row along Y, spaced by width + distance.
     Box ``step`` is above the lower box, earlier boxes have moved on to -Y,
     later ones wait at +Y. The lower box holds the layers of steps 1 to
     ``step``; earlier steps are fully drained, later ones are still full.
-    ``step = steps + 1`` moves all boxes past the lower box (all drained, the
-    lower box is free).
+    ``step = steps + 1`` moves all boxes past the lower box, which is then
+    free; ``time`` (0-1) then runs through all steps in turn, e.g. with two
+    steps 0-0.5 drains box 1 and 0.5-1 box 2, so time=1 is the final state.
 
     Per step N (entries beyond ``steps`` are ignored):
 
@@ -766,12 +973,17 @@ def experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, widt
 
     With ``ghenv`` the component's inputs are switched to the access they
     need (``cut_geos`` Tree, ``sand_colors``/``sand_heights`` List Access).
+
+    ``update`` is handled by ``experiment``: with False nothing is solved
+    and the document is left as it is until ``update`` is True again.
     """
     from . import layer
     from .sand_tools import boxes, openings, buried_sand
 
     _step_access(ghenv)
+    start = perf_counter()
     doc = layer._document(doc)
+    _english_root(doc)
     tolerance = doc.ModelAbsoluteTolerance
     layout = str(getattr(layout, "Value", layout)).strip().lower()
     hole_size = str(getattr(hole_size, "Value", hole_size)).strip().lower()
@@ -787,13 +999,13 @@ def experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, widt
     step = 1 if step is None else int(round(_number(step, "step")))
     distance = 0.0 if distance is None else _number(distance, "distance")
     if steps < 1:
-        raise ValueError("steps muss mindestens 1 sein.")
+        raise ValueError("steps must be at least 1.")
     # step = steps + 1 moves every upper box past the lower box.
     step = max(1, min(steps + 1, step))
     if min(length, width, height) <= tolerance or not 0 < angle < 90:
-        raise ValueError("Boxmaße müssen größer als die Rhino-Toleranz sein; 0 < angle < 90°.")
+        raise ValueError("Box dimensions must exceed the Rhino tolerance; 0 < angle < 90°.")
     if min(wall_height, time, diameter, distance) < 0:
-        raise ValueError("Negative Werte sind nicht erlaubt.")
+        raise ValueError("Negative values are not allowed.")
     heights = _step_heights(sand_heights, steps, height)
     volumes = [h * length * width for h in heights]
     time = max(0.0, min(1.0, time))
@@ -816,10 +1028,8 @@ def experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, widt
             ))
         except ValueError as error:
             raise ValueError(f"cut_geos (step {k}): {error}") from error
-    mesh = getattr(mesh, "Value", mesh)
-    if not isinstance(mesh, bool):
-        raise ValueError("mesh muss ein Boolean Toggle sein; Auflösung über mesh_size einstellen.")
-    mesh_size = max(0, min(10, _number(mesh_size, "mesh_size")))
+    mode = _mode(method)
+    resolution = max(0, min(10, _number(resolution, "resolution")))
     crater = max(0, min(10, _number(crater, "crater")))
     rounding = max(0, min(10, _number(rounding, "rounding")))
     wall_color = _color(wall_color, "wall_color", (174, 193, 192))
@@ -833,99 +1043,152 @@ def experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, widt
     lower_walls, upper_walls = walls[:len(walls) // 2], walls[len(walls) // 2:]
     slope = math.tan(math.radians(angle))
     offsets = {k: (k - step) * (width + distance) for k in range(1, steps + 1)}
-    sand = {k: [] for k in range(1, steps + 1)}
+    # Sand per step in the lower box (no Y offset) and in its upper box.
+    lower_sand = {k: [] for k in range(1, steps + 1)}
+    upper_sand = {k: [] for k in range(1, steps + 1)}
 
-    if steps == 1 and step == 1:
-        volume, fill = volumes[0], heights[0]
-        sources = plates[0][0]
-        has_slots = any(len(source) > 3 for source in sources)
-        profiles = {}
-        if mesh or not has_slots:
-            xs, ys, lower, upper, _ = buried_sand(
-                length, width, height, slope, volume, time, sources,
-                mesh_size=mesh_size if mesh else 0, crater=crater, rounding=rounding,
-                profiles=None if mesh else profiles,
-            )
+    # All steps share one lattice so that each layer lies exactly on the
+    # sand of the previous steps.
+    grid = tuple(source for sources, _, _ in plates for source in sources)
+    cumulative = None
+    # (step, Y offset, target, job): the fields are solved in order, the shapes of
+    # all layers and boxes are built afterwards (Breps at the same time).
+    jobs = []
+    for k, (sources, _, _) in enumerate(plates, 1):
+        if step > steps:
+            # time runs through all steps in turn: step k drains during
+            # [(k - 1) / steps, k / steps].
+            t = max(0.0, min(1.0, time * steps - (k - 1)))
         else:
-            xs, ys, lower, upper, _ = buried_sand(
-                length, width, height, slope, volume, time, sources,
-                mesh_size=mesh_size, crater=crater, rounding=rounding,
-            )
-        if mesh:
-            sand[1] = [m for m in (_sand_mesh(xs, ys, lower, clearance),
-                                   _sand_mesh(xs, ys, upper, height + clearance))
-                       if m is not None]
-        elif has_slots:
-            # Spline cuts cannot be cut analytically: build both chambers as smooth
-            # height-field Breps, which cannot fold or self-intersect.
-            lower_solids, upper_solids = _build_all([
-                partial(_smooth_solid, xs, ys, lower, clearance, height, tolerance),
-                partial(_smooth_upper, xs, ys, upper, height + clearance, fill, tolerance),
-            ], parallel=True)
-            sand[1] = [*lower_solids, *upper_solids]
-        else:
-            from .sand_tools import sand_solids
-            sand[1], _ = sand_solids(
-                length, width, height, clearance, slope, fill,
-                sources, profiles.get('peaks', []), profiles.get('lower_peaks', []),
-                profiles.get('rims', ()), profiles.get('crowns', []),
-                crater / 10, tolerance,
-            )
-    else:
-        # All steps share one lattice so that each layer lies exactly on the
-        # sand of the previous steps.
-        grid = tuple(source for sources, _, _ in plates for source in sources)
-        cumulative = None
-        # (step, Y offset, job): the fields are solved in order, the shapes of
-        # all layers and boxes are built afterwards (Breps at the same time).
-        jobs = []
-        for k, (sources, _, _) in enumerate(plates, 1):
             t = 1.0 if k < step else time if k == step else 0.0
-            xs, ys, top, upper, _ = buried_sand(
-                length, width, height, slope, volumes[k - 1], t, sources,
-                mesh_size=mesh_size, crater=crater, rounding=rounding,
-                base=cumulative, grid_sources=grid,
-            )
-            if k <= step:
-                base = cumulative if cumulative is not None else [0.0] * len(top)
-                if mesh:
-                    layer_job = partial(_sand_mesh, xs, ys,
-                                        [max(0.0, a - b) for a, b in zip(top, base)],
-                                        clearance, base=base)
-                else:
-                    layer_job = partial(_layer_solid, xs, ys, base, top, clearance,
-                                        height, tolerance, k)
-                jobs.append((k, 0, layer_job))
-                cumulative = top
-            if mesh:
-                upper_job = partial(_sand_mesh, xs, ys, upper, height + clearance)
+        xs, ys, top, upper, _ = buried_sand(
+            length, width, height, slope, volumes[k - 1], t, sources,
+            resolution=resolution, crater=crater, rounding=rounding,
+            base=cumulative, grid_sources=grid,
+        )
+        if k <= step:
+            base = cumulative if cumulative is not None else [0.0] * len(top)
+            if mode == "mesh":
+                layer_job = partial(_sand_mesh, xs, ys,
+                                    [max(0.0, a - b) for a, b in zip(top, base)],
+                                    clearance, base=base)
+            elif mode == "subd":
+                # Later layers get thinner minimum films: where a layer
+                # runs dry, the layer below stays visible.
+                layer_job = partial(_sand_subd, xs, ys,
+                                    [max(0.0, a - b) for a, b in zip(top, base)],
+                                    clearance, clearance / k, base=base)
             else:
-                upper_job = partial(_smooth_upper, xs, ys, upper, height + clearance,
-                                    heights[k - 1], tolerance)
-            jobs.append((k, offsets[k], upper_job))
-        results = _build_all([job for _, _, job in jobs], parallel=not mesh)
-        for (k, dy, _), shapes in zip(jobs, results):
-            if not isinstance(shapes, list):
-                shapes = [] if shapes is None else [shapes]
-            sand[k].extend(_shift(shapes, dy))
+                # Each later layer steps back from the walls by one more
+                # inset (at most half the outer grid cell over all steps).
+                gap = min(xs[1] - xs[0], xs[-1] - xs[-2], ys[1] - ys[0], ys[-1] - ys[-2])
+                inset = min(clearance, 0.5 * gap / steps)
+                # Dry parts sink LAYER_DROP clearances per layer plus the
+                # rise from the inset at twice the slope, so older layers
+                # cover them without shimmering.
+                drop = (k - 1) * (LAYER_DROP * clearance + 2 * slope * inset)
+                layer_job = partial(_layer_solid, xs, ys, base, top, clearance,
+                                    height, tolerance, k, (k - 1) * inset, drop)
+            jobs.append((k, 0, lower_sand, layer_job))
+            cumulative = top
+        if mode == "mesh":
+            upper_job = partial(_sand_mesh, xs, ys, upper, height + clearance)
+        elif mode == "subd":
+            upper_job = partial(_sand_subd, xs, ys, upper, height + clearance, clearance)
+        else:
+            upper_job = partial(_smooth_upper, xs, ys, upper, height + clearance,
+                                heights[k - 1], tolerance)
+        jobs.append((k, offsets[k], upper_sand, upper_job))
+    results = _build_all([job for *_, job in jobs], parallel=mode != "mesh")
+    for (k, dy, target, _), shapes in zip(jobs, results):
+        if not isinstance(shapes, list):
+            shapes = [] if shapes is None else [shapes]
+        target[k].extend(_shift(shapes, dy))
 
-    outlines, separators, box_walls = [], [], list(lower_walls)
-    for k, (_, holes, plate) in enumerate(plates, 1):
-        outlines.extend(_shift(holes, offsets[k]))
-        separators.extend(_shift(plate, offsets[k]))
-        copies = upper_walls if not offsets[k] else [w.DuplicateBrep() for w in upper_walls]
-        box_walls.extend(_shift(copies, offsets[k]))
-
-    palette = {"hole": ("01_Loch", (0, 0, 0), 0, 0)}
-    groups = {"hole": outlines}
+    # Layers: Lower_Box::{Walls, Floor, Sand_k} for the shared lower box and
+    # the sand layer of every step in it; Step_k::{Walls_k, Floor_k, Sand_k}
+    # for upper box k, its perforated plate and its sand. Hole outlines are
+    # not drawn.
+    palette, groups = {}, {}
+    _add_layer(groups, palette, "lower_walls", "Lower_Box::Walls", list(lower_walls),
+               wall_color, 70, 0.08)
+    _add_layer(groups, palette, "lower_floor", "Lower_Box::Floor", list(floor), floor_color, 20)
     for k in range(1, steps + 1):
-        palette[_sand_key(k)] = (_sand_layer(k), colors[k], 0, 0)
-        groups[_sand_key(k)] = sand[k]
-    palette["floor"] = ("03_Boeden", floor_color, 20, 0)
-    palette["walls"] = ("04_Waende", wall_color, 70, 0.08)
-    groups["floor"] = [*floor, *separators]
-    groups["walls"] = box_walls
+        _add_layer(groups, palette, f"lower_sand_{k}", f"Lower_Box::Sand_{k}",
+                   lower_sand[k], colors[k])
+    for k, (_, _, plate) in enumerate(plates, 1):
+        copies = upper_walls if not offsets[k] else [w.DuplicateBrep() for w in upper_walls]
+        _add_layer(groups, palette, f"step_{k}_walls", f"Step_{k}::Walls_{k}",
+                   _shift(copies, offsets[k]), wall_color, 70, 0.08)
+        _add_layer(groups, palette, f"step_{k}_floor", f"Step_{k}::Floor_{k}",
+                   _shift(plate, offsets[k]), floor_color, 20)
+        _add_layer(groups, palette, f"step_{k}_sand", f"Step_{k}::Sand_{k}",
+                   upper_sand[k], colors[k])
+    walls = [key for key in palette if key.endswith("_walls")]
     layer.cache_geometry(
-        groups, cache_id, doc=doc, force=force, palette=palette, root="CDF_Sandhaufen",
-        transparencies={"walls": 0.82}, shadowless=("walls",),
+        groups, cache_id, doc=doc, force=force, palette=palette, root=_ROOT,
+        transparencies=dict.fromkeys(walls, 0.82), shadowless=walls,
     )
+    _remove_unused_layers(doc, _ROOT, [name for name, *_ in palette.values()])
+    return mode, perf_counter() - start
+
+
+_METHOD_NAMES = {"mesh": "Mesh", "brep": "Brep", "subd": "SubD"}
+_TIMES = {}  # fallback outside Rhino
+
+
+def _times(cache_id):
+    """Run times of one component, kept across solutions and module reloads."""
+    try:
+        import scriptcontext
+        store = scriptcontext.sticky
+    except ImportError:
+        store = _TIMES
+    key = f"cdf_assignment03_times_{cache_id}"
+    if key not in store:
+        store[key] = {"last": None, "methods": {}}
+    return store[key]
+
+
+def _report(times):
+    """Text for ``out``: the last time of each method."""
+    if times["last"] is None:
+        return "No solution computed yet."
+    lines = ["Last run time per method:"]
+    for key, name in _METHOD_NAMES.items():
+        entry = times["methods"].get(key)
+        lines.append(f"  {name:<5} " + (f"{entry[0]:8.3f} s  ({entry[1]})" if entry else "       -"))
+    return "\n".join(lines)
+
+
+def _update(value):
+    """State of the ``update`` input; unconnected (None) means True."""
+    value = getattr(value, "Value", value)
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off", "")
+    return bool(value)
+
+
+@wraps(_experiment)
+def experiment(*args, **kwargs):
+    times = _times(kwargs.get("cache_id", "assignment03"))
+    if not _update(kwargs.pop("update", True)):
+        # Paused: neither solve nor touch the document; setting update to
+        # True again re-solves the component with the current inputs.
+        report = "Update paused (update = False).\n" + _report(times)
+        print(report)
+        return report
+    try:
+        method, seconds = _experiment(*args, **kwargs)
+    except Exception:
+        if times["last"] is not None:
+            print("This solution failed; last result:\n" + _report(times))
+        raise
+    stamp = strftime("%Y-%m-%d %H:%M:%S")
+    times["last"] = (method, seconds, stamp)
+    times["methods"][method] = (seconds, stamp)
+    report = _report(times)
+    print(report)
+    return report

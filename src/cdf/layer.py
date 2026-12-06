@@ -69,12 +69,32 @@ def _child_index(doc, parent_id, name, root):
     return candidates[0] if candidates else -1
 
 
+def _path_index(doc, parent_id, name, root):
+    """Index of the nested layer root::name ("A::B::C"); creates missing levels."""
+    path, index = root, -1
+    for part in name.split("::"):
+        path += "::" + part
+        index = doc.Layers.FindByFullPath(path, -1)
+        if index < 0:
+            item = Rhino.DocObjects.Layer()
+            item.Name = part
+            item.ParentLayerId = parent_id
+            index = doc.Layers.Add(item)
+            if index < 0:
+                raise RuntimeError("Could not create layer: " + path)
+        parent_id = doc.Layers[index].Id
+    return index
+
+
 def ensure_layers(doc=None, *, palette=None, root=ROOT, textures=None, transparencies=None):
     """Create/update managed layers and materials, reusing older display names.
 
     A tagged composition root and uniquely numbered child layers are renamed in
     place, preserving layer IDs. Their existing CDF materials are reused when
     their names match the previous child labels. Ownership/cache keys stay stable.
+    A palette name with "::" (e.g. "Step_1::Box::Walls") is a nested layer
+    below the root: it is found by its full path, missing levels are created,
+    and only the last level gets the colour and material.
     """
     doc = _document(doc)
     palette = _palette(palette)
@@ -90,14 +110,18 @@ def ensure_layers(doc=None, *, palette=None, root=ROOT, textures=None, transpare
     parent_id = parent.Id
     indices = {}
     for key, (name, rgb, shine, reflection) in palette.items():
-        index = _child_index(doc, parent_id, name, root)
+        leaf = name.rsplit("::", 1)[-1]
+        if leaf != name:
+            index = _path_index(doc, parent_id, name, root)
+        else:
+            index = _child_index(doc, parent_id, name, root)
         previous_name = None
         previous_material_index = -1
         if index >= 0:
             item = doc.Layers[index]
             previous_name = item.Name
             previous_material_index = item.RenderMaterialIndex
-        material_name = root + "_" + name
+        material_name = root + "_" + name.replace("::", "_")
         material_index = doc.Materials.Find(material_name, True)
         if material_index < 0 and 0 <= previous_material_index < doc.Materials.Count:
             previous_material = doc.Materials[previous_material_index]
@@ -129,7 +153,7 @@ def ensure_layers(doc=None, *, palette=None, root=ROOT, textures=None, transpare
             raise RuntimeError("Could not create material layer: " + name)
         item = doc.Layers[index]
         # Document-controlled layer setters apply immediately; no CommitChanges().
-        item.Name = name
+        item.Name = leaf
         item.Color = Color.FromArgb(*rgb)
         item.RenderMaterialIndex = material_index
         indices[key] = index
