@@ -10,7 +10,7 @@ accesses automatically)::
         height, wall_height, angle, time, diameter, sand_heights,
         method=method, resolution=resolution, crater=crater, rounding=rounding,
         wall_color=wall_color, floor_color=floor_color, sand_colors=sand_colors,
-        steps=steps, step=step, distance=distance, update=update,
+        steps=steps, step=step, distance=distance, align=align, update=update,
         cache_id=str(ghenv.Component.InstanceGuid), ghenv=ghenv,
     )
     ghenv.Component.Hidden = True
@@ -42,9 +42,12 @@ of step k in the lower box) and, per step k, Step_k::Walls_k, ::Floor_k
 (upper box and perforated plate) and ::Sand_k (the sand in its upper box).
 Hole outlines are not drawn; empty layers of earlier versions or removed
 steps are deleted.
-``steps`` upper boxes stand in a row along Y (spacing width + ``distance``);
-``step`` selects the box above the lower box; ``step = steps + 1`` moves all
-upper boxes past it. Each step pours its own sand layer onto the layers of
+``align="horizontal"`` (default): ``steps`` upper boxes stand in a row along
+Y (spacing width + ``distance``); ``step`` selects the box above the lower
+box; ``step = steps + 1`` moves all upper boxes past it.
+``align="vertical"``: the upper boxes 1 to ``step`` are stacked above the
+lower box, each one ``distance`` higher than the box below, box ``step``
+on top; later boxes are not shown. Each step pours its own sand layer onto the layers of
 the previous steps. All methods use the same height field: Brep mode
 builds smooth single-valued NURBS height surfaces trimmed at their floor
 (the Brep of a later layer also encloses the sand below it, no Booleans;
@@ -908,13 +911,24 @@ def _remove_unused_layers(doc, root, names):
         doc.Layers.Delete(item.Index, True)
 
 
-def _shift(shapes, dy):
-    """Move shapes along Y in place and return them."""
-    if dy:
+def _shift(shapes, offset):
+    """Move shapes by the (x, y, z) ``offset`` in place and return them."""
+    if any(offset):
         for shape in shapes:
-            if not shape.Translate(rg.Vector3d(0, dy, 0)):
+            if not shape.Translate(rg.Vector3d(*offset)):
                 raise RuntimeError("Could not move an upper box.")
     return shapes
+
+
+def _align(value):
+    """Arrangement "horizontal" or "vertical" of the ``align`` input."""
+    value = getattr(value, "Value", value)
+    if value is None or not str(value).strip():
+        return "horizontal"
+    align = str(value).strip().lower()
+    if align not in ("horizontal", "vertical"):
+        raise ValueError(f'align must be "horizontal" or "vertical" (got {value!r}).')
+    return align
 
 
 def _mode(value):
@@ -932,7 +946,7 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
                height, wall_height, angle, time, diameter, sand_heights, *,
                method="Mesh", resolution=0, crater=10, rounding=3,
                wall_color=None, floor_color=None, sand_colors=None,
-               steps=1, step=1, distance=0,
+               steps=1, step=1, distance=0, align="horizontal",
                cache_id="assignment03", doc=None, force=False, ghenv=None, update=True):
     """Cache the chambers in the Rhino document; print and return a report.
 
@@ -951,13 +965,20 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
     "Brep" or "SubD" (case is ignored; a Boolean Toggle still selects Mesh
     for True and Brep for False), ``resolution`` (0-10) the grid density.
 
-    ``steps`` upper boxes stand in a row along Y, spaced by width + distance.
-    Box ``step`` is above the lower box, earlier boxes have moved on to -Y,
-    later ones wait at +Y. The lower box holds the layers of steps 1 to
-    ``step``; earlier steps are fully drained, later ones are still full.
-    ``step = steps + 1`` moves all boxes past the lower box, which is then
-    free; ``time`` (0-1) then runs through all steps in turn, e.g. with two
-    steps 0-0.5 drains box 1 and 0.5-1 box 2, so time=1 is the final state.
+    The lower box holds the layers of steps 1 to ``step``; earlier steps are
+    fully drained, later ones are still full. ``align`` arranges the
+    ``steps`` upper boxes:
+
+    * "horizontal" (default): the boxes stand in a row along Y, spaced by
+      width + distance. Box ``step`` is above the lower box, earlier boxes
+      have moved on to -Y, later ones wait at +Y. ``step = steps + 1`` moves
+      all boxes past the lower box, which is then free; ``time`` (0-1) then
+      runs through all steps in turn, e.g. with two steps 0-0.5 drains box 1
+      and 0.5-1 box 2, so time=1 is the final state.
+    * "vertical": boxes 1 to ``step`` are stacked above the lower box,
+      each one ``distance`` higher than the box below, box 1 at the
+      bottom and box ``step`` on top; later boxes are not shown (their layers stay empty). ``step`` is
+      limited to ``steps``.
 
     Per step N (entries beyond ``steps`` are ignored):
 
@@ -1000,8 +1021,9 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
     distance = 0.0 if distance is None else _number(distance, "distance")
     if steps < 1:
         raise ValueError("steps must be at least 1.")
-    # step = steps + 1 moves every upper box past the lower box.
-    step = max(1, min(steps + 1, step))
+    align = _align(align)
+    # Horizontal: step = steps + 1 moves every upper box past the lower box.
+    step = max(1, min(steps + (align == "horizontal"), step))
     if min(length, width, height) <= tolerance or not 0 < angle < 90:
         raise ValueError("Box dimensions must exceed the Rhino tolerance; 0 < angle < 90°.")
     if min(wall_height, time, diameter, distance) < 0:
@@ -1042,8 +1064,15 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
                          clearance=clearance)
     lower_walls, upper_walls = walls[:len(walls) // 2], walls[len(walls) // 2:]
     slope = math.tan(math.radians(angle))
-    offsets = {k: (k - step) * (width + distance) for k in range(1, steps + 1)}
-    # Sand per step in the lower box (no Y offset) and in its upper box.
+    # Offset (x, y, z) of upper box k and its sand from the place above the
+    # lower box; vertical: boxes after step are not shown.
+    if align == "vertical":
+        offsets = {k: (0.0, 0.0, (k - 1) * distance) for k in range(1, steps + 1)}
+        shown = range(1, step + 1)
+    else:
+        offsets = {k: (0.0, (k - step) * (width + distance), 0.0) for k in range(1, steps + 1)}
+        shown = range(1, steps + 1)
+    # Sand per step in the lower box (no offset) and in its upper box.
     lower_sand = {k: [] for k in range(1, steps + 1)}
     upper_sand = {k: [] for k in range(1, steps + 1)}
 
@@ -1051,10 +1080,12 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
     # sand of the previous steps.
     grid = tuple(source for sources, _, _ in plates for source in sources)
     cumulative = None
-    # (step, Y offset, target, job): the fields are solved in order, the shapes of
+    # (step, offset, target, job): the fields are solved in order, the shapes of
     # all layers and boxes are built afterwards (Breps at the same time).
     jobs = []
     for k, (sources, _, _) in enumerate(plates, 1):
+        if k not in shown:
+            break
         if step > steps:
             # time runs through all steps in turn: step k drains during
             # [(k - 1) / steps, k / steps].
@@ -1089,7 +1120,7 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
                 drop = (k - 1) * (LAYER_DROP * clearance + 2 * slope * inset)
                 layer_job = partial(_layer_solid, xs, ys, base, top, clearance,
                                     height, tolerance, k, (k - 1) * inset, drop)
-            jobs.append((k, 0, lower_sand, layer_job))
+            jobs.append((k, (0, 0, 0), lower_sand, layer_job))
             cumulative = top
         if mode == "mesh":
             upper_job = partial(_sand_mesh, xs, ys, upper, height + clearance)
@@ -1100,10 +1131,10 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
                                 heights[k - 1], tolerance)
         jobs.append((k, offsets[k], upper_sand, upper_job))
     results = _build_all([job for *_, job in jobs], parallel=mode != "mesh")
-    for (k, dy, target, _), shapes in zip(jobs, results):
+    for (k, offset, target, _), shapes in zip(jobs, results):
         if not isinstance(shapes, list):
             shapes = [] if shapes is None else [shapes]
-        target[k].extend(_shift(shapes, dy))
+        target[k].extend(_shift(shapes, offset))
 
     # Layers: Lower_Box::{Walls, Floor, Sand_k} for the shared lower box and
     # the sand layer of every step in it; Step_k::{Walls_k, Floor_k, Sand_k}
@@ -1117,7 +1148,12 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
         _add_layer(groups, palette, f"lower_sand_{k}", f"Lower_Box::Sand_{k}",
                    lower_sand[k], colors[k])
     for k, (_, _, plate) in enumerate(plates, 1):
-        copies = upper_walls if not offsets[k] else [w.DuplicateBrep() for w in upper_walls]
+        if k not in shown:
+            copies, plate = [], []
+        elif any(offsets[k]):
+            copies = [w.DuplicateBrep() for w in upper_walls]
+        else:
+            copies = upper_walls
         _add_layer(groups, palette, f"step_{k}_walls", f"Step_{k}::Walls_{k}",
                    _shift(copies, offsets[k]), wall_color, 70, 0.08)
         _add_layer(groups, palette, f"step_{k}_floor", f"Step_{k}::Floor_{k}",
