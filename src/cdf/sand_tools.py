@@ -19,6 +19,8 @@ import Rhino
 import Rhino.Geometry as rg
 from System import Array, Guid
 
+from .material_tools import find_geometry
+
 
 _MAX_SLOT_SEGMENTS = 512
 
@@ -118,39 +120,6 @@ def _layout_points(layout, param_1, param_2, rng, a, b, radius, tol):
     raise ValueError("Unknown layout: {!r}".format(layout))
 
 
-def _find_geometry(guid, doc=None):
-    """Geometry of a Guid from the Rhino document or the Grasshopper ghdoc."""
-    docs = [doc, Rhino.RhinoDoc.ActiveDoc]
-    try:
-        import scriptcontext
-        docs.append(scriptcontext.doc)
-    except ImportError:
-        pass
-    for source in docs:
-        objects = getattr(source, "Objects", None)
-        if objects is None:
-            continue
-        # The Grasshopper document proxy (ghdoc) offers FindGeometry.
-        find_geometry = getattr(objects, "FindGeometry", None)
-        if find_geometry is not None:
-            geometry = find_geometry(guid)
-            if geometry is not None:
-                return geometry
-        find_id = getattr(objects, "FindId", None)
-        if find_id is not None:
-            obj = find_id(guid)
-            if obj is not None:
-                return obj.Geometry
-    try:
-        import rhinoscriptsyntax as rs
-        geometry = rs.coercegeometry(guid)
-    except Exception:
-        geometry = None
-    if geometry is None:
-        raise ValueError("cut_geos refers to a Rhino object that was not found.")
-    return geometry
-
-
 def _custom_items(value, doc=None):
     """Flatten common collections and unwrap Rhino objects / Grasshopper goo."""
     if value is None:
@@ -168,7 +137,7 @@ def _custom_items(value, doc=None):
     elif isinstance(value, rg.Point):
         yield value.Location
     elif isinstance(value, Guid):
-        yield from _custom_items(_find_geometry(value, doc), doc)
+        yield from _custom_items(find_geometry(value, doc, "cut_geos"), doc)
     elif hasattr(value, "ScriptVariable"):
         unwrapped = value.ScriptVariable()
         if unwrapped is None or unwrapped is value or type(unwrapped) is type(value):

@@ -170,8 +170,38 @@ def _fingerprint(groups, palette, root):
     return digest.hexdigest()
 
 
+def _owner_id(cache_id, root):
+    return cache_id if root == ROOT else root + ":" + cache_id
+
+
+def clear_cache(cache_id="default", doc=None, *, root=ROOT):
+    """Delete the objects of a cache, e.g. when its component stops caching.
+
+    Only objects owned by this cache are removed. A cache without stored
+    state holds no objects, so the document is not searched then.
+    Returns whether the cache held state.
+    """
+    doc = _document(doc)
+    owner_id = _owner_id(str(cache_id), root)
+    if doc.Strings.GetValue(STATE_SECTION, owner_id) is None:
+        return False
+    owned = [obj.Id for obj in doc.Objects.GetObjectList(Rhino.DocObjects.ObjectType.AnyObject)
+             if obj.Attributes.GetUserString(OWNER_KEY) == owner_id]
+    undo = doc.BeginUndoRecord("Clear CDF cache")
+    try:
+        for object_id in owned:
+            doc.Objects.Delete(object_id, True)
+        doc.Strings.Delete(STATE_SECTION, owner_id)
+    finally:
+        if undo:
+            doc.EndUndoRecord(undo)
+        doc.Views.Redraw()
+    return True
+
+
 def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette=None, root=ROOT,
-                   plot_weights=None, textures=None, transparencies=None, shadowless=()):
+                   plot_weights=None, textures=None, transparencies=None, shadowless=(),
+                   arrows=()):
     """Synchronize only owned objects, never every object on a layer.
 
     Identical geometry and palette inputs preserve manual edits and deletions.
@@ -183,7 +213,8 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
     these widths are written to object attributes and included in cache state.
     Optional transparencies maps palette keys to material transparency (0–1)
     and is included in the fingerprint. Groups in shadowless neither cast nor
-    receive shadows. Omitting styling options preserves the original fingerprint.
+    receive shadows. Curves of groups in arrows get an arrowhead at their end.
+    Omitting styling options preserves the original fingerprint.
     """
     doc = _document(doc)
     palette = _palette(palette)
@@ -220,6 +251,13 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
         signature = hashlib.sha256(
             (signature + repr(sorted(shadowless))).encode("utf-8")
         ).hexdigest()
+    arrows = frozenset(arrows)
+    if not arrows <= set(palette):
+        raise ValueError("Arrow settings must reference palette groups.")
+    if arrows:
+        signature = hashlib.sha256(
+            (signature + "arrows" + repr(sorted(arrows))).encode("utf-8")
+        ).hexdigest()
     if textures:
         digest = hashlib.sha256(signature.encode("ascii"))
         for key, path in sorted(textures.items()):
@@ -229,7 +267,7 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
             with open(path, "rb") as bitmap:
                 digest.update(hashlib.sha256(bitmap.read()).digest())
         signature = digest.hexdigest()
-    owner_id = cache_id if root == ROOT else root + ":" + cache_id
+    owner_id = _owner_id(cache_id, root)
     owned = [obj for obj in doc.Objects.GetObjectList(Rhino.DocObjects.ObjectType.AnyObject)
              if obj.Attributes.GetUserString(OWNER_KEY) == owner_id]
     if not force and doc.Strings.GetValue(STATE_SECTION, owner_id) == signature:
@@ -249,6 +287,8 @@ def cache_geometry(groups, cache_id="default", doc=None, *, force=False, palette
                 if key in shadowless:
                     attributes.CastsShadows = False
                     attributes.ReceivesShadows = False
+                if key in arrows:
+                    attributes.ObjectDecoration = Rhino.DocObjects.ObjectDecoration.EndArrowhead
                 if plot_weights is not None:
                     attributes.PlotWeightSource = Rhino.DocObjects.ObjectPlotWeightSource.PlotWeightFromObject
                     attributes.PlotWeight = plot_weights[key]

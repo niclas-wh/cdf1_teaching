@@ -82,38 +82,7 @@ import Rhino
 import Rhino.Geometry as rg
 from System import Array, Guid
 
-
-def _number(value, name):
-    value = float(getattr(value, "Value", value))
-    if not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite number.")
-    return value
-
-
-def _color(value, name, default):
-    """Return an (r, g, b) tuple from a colour, Grasshopper goo or tuple."""
-    if value is None:
-        return default
-    value = getattr(value, "Value", value)
-    if value is None:
-        return default
-    if all(hasattr(value, key) for key in ("R", "G", "B")):
-        if getattr(value, "IsEmpty", False):
-            return default
-        rgb = (value.R, value.G, value.B)
-    elif isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return default
-        rgb = tuple(int(part) for part in text.replace(";", ",").split(","))
-    else:
-        rgb = tuple(value)
-    if len(rgb) == 4:
-        rgb = rgb[1:]
-    rgb = tuple(int(c) for c in rgb)
-    if len(rgb) != 3 or not all(0 <= c <= 255 for c in rgb):
-        raise ValueError(f"{name} must be a colour (e.g. a Colour Swatch).")
-    return rgb
+from . import material_tools as mt
 
 
 def _circle(radius, z):
@@ -155,10 +124,10 @@ def _crater_pile(radius, rim_radius, depth, slope, tolerance):
 
 def geometry(diameter, height, angle, volume):
     """Return (hole circle, or point if diameter=0, closed sand Brep)."""
-    diameter = _number(diameter, "diameter")
-    height = _number(height, "height")
-    angle = _number(angle, "angle")
-    volume = _number(volume, "volume")
+    diameter = mt.number(diameter, "diameter")
+    height = mt.number(height, "height")
+    angle = mt.number(angle, "angle")
+    volume = mt.number(volume, "volume")
     if diameter < 0 or height < 0 or volume <= 0 or not 0 < angle < 90:
         raise ValueError("diameter and height >= 0, volume > 0, 0 < angle < 90°.")
 
@@ -202,7 +171,7 @@ _OLD_ROOT = "CDF_Sandhaufen"  # German layer name of earlier versions
 def _english_root(doc):
     """Rename the root layer of earlier versions in place.
 
-    Its old child layers are deleted once empty (``_remove_unused_layers``).
+    Its old child layers are deleted once empty (``material_tools.remove_unused_layers``).
     """
     old = doc.Layers.FindByFullPath(_OLD_ROOT, -1)
     if old >= 0 and doc.Layers.FindByFullPath(_ROOT, -1) < 0:
@@ -797,32 +766,6 @@ _CUT_ITEMS = (rg.GeometryBase, rg.Point3d, rg.Line, rg.Circle, rg.Arc,
               rg.Polyline, rg.Rectangle3d, rg.Ellipse)
 
 
-def _step_access(ghenv):
-    """Set the access of cut_geos, sand_colors and sand_heights and re-solve."""
-    if ghenv is None:
-        return
-    import Grasshopper
-
-    access = Grasshopper.Kernel.GH_ParamAccess
-    component = ghenv.Component
-    changed = []
-    for param in component.Params.Input:
-        wanted = _STEP_ACCESS.get(param.NickName or "")
-        if wanted is not None and param.Access != getattr(access, wanted):
-            param.Access = getattr(access, wanted)
-            changed.append(f"{param.NickName} -> {wanted.capitalize()} Access")
-    if not changed:
-        return
-    document = component.OnPingDocument()
-    if document is not None:
-        document.ScheduleSolution(
-            1, Grasshopper.Kernel.GH_Document.GH_ScheduleDelegate(
-                lambda _: component.ExpireSolution(False)),
-        )
-    raise ValueError(f"Input access changed ({', '.join(changed)}); "
-                     "the solution restarts.")
-
-
 def _unwrap(value):
     return getattr(value, "Value", value) if hasattr(value, "ScriptVariable") else value
 
@@ -869,7 +812,7 @@ def _step_heights(value, steps, height):
         raise ValueError("sand_heights needs at least one height.")
     if any(_unwrap(entry) is None for entry in entries):
         raise ValueError("sand_heights contains empty entries.")
-    heights = [_number(entry, "sand_heights") for entry in entries]
+    heights = [mt.number(entry, "sand_heights") for entry in entries]
     heights += heights[-1:] * (steps - len(heights))
     heights = heights[:steps]
     if min(heights) < 0 or max(heights) > height:
@@ -885,30 +828,6 @@ def _add_layer(groups, palette, key, name, shapes, color, shine=0, reflection=0)
     """Add the layer ``name`` (path below the root) with its shapes."""
     groups[key] = shapes
     palette[key] = (name, color, shine, reflection)
-
-
-def _remove_unused_layers(doc, root, names):
-    """Delete empty layers below ``root`` that ``names`` no longer use.
-
-    These are the layers of earlier versions (01_Hole, 03_Floors, ...) and
-    of steps that no longer exist. Layers with objects or sublayers are kept
-    (Rhino refuses to delete a layer with objects or the current layer), so
-    the user's own geometry is never removed.
-    """
-    keep = set()
-    for name in names:
-        parts = name.split("::")
-        keep.update("::".join((root, *parts[:i])) for i in range(1, len(parts) + 1))
-    prefix = root + "::"
-    unused = [item for item in doc.Layers
-              if not item.IsDeleted and item.FullPath.startswith(prefix)
-              and item.FullPath not in keep]
-    # Deepest first, so a parent is empty once its sublayers are gone.
-    for item in sorted(unused, key=lambda item: item.FullPath.count("::"), reverse=True):
-        children = item.GetChildren()
-        if children and any(not child.IsDeleted for child in children):
-            continue
-        doc.Layers.Delete(item.Index, True)
 
 
 def _shift(shapes, offset):
@@ -1001,7 +920,7 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
     from . import layer
     from .sand_tools import boxes, openings, buried_sand
 
-    _step_access(ghenv)
+    mt.set_access(ghenv, _STEP_ACCESS)
     start = perf_counter()
     doc = layer._document(doc)
     _english_root(doc)
@@ -1011,14 +930,14 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
     if layout not in ("single", "grid", "random", "none") or hole_size not in ("uniform", "random"):
         raise ValueError("layout: single/grid/random/none; hole_size: uniform/random.")
     length, width, height, wall_height, angle, time, diameter = (
-        _number(value, name) for name, value in zip(
+        mt.number(value, name) for name, value in zip(
             "length width height wall_height angle time diameter".split(),
             (length, width, height, wall_height, angle, time, diameter),
         )
     )
-    steps = 1 if steps is None else int(round(_number(steps, "steps")))
-    step = 1 if step is None else int(round(_number(step, "step")))
-    distance = 0.0 if distance is None else _number(distance, "distance")
+    steps = 1 if steps is None else int(round(mt.number(steps, "steps")))
+    step = 1 if step is None else int(round(mt.number(step, "step")))
+    distance = 0.0 if distance is None else mt.number(distance, "distance")
     if steps < 1:
         raise ValueError("steps must be at least 1.")
     align = _align(align)
@@ -1031,12 +950,12 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
     heights = _step_heights(sand_heights, steps, height)
     volumes = [h * length * width for h in heights]
     time = max(0.0, min(1.0, time))
-    param_1 = max(-1, min(1, _number(param_1, "param_1")))
-    param_2 = max(-1, min(1, _number(param_2, "param_2")))
-    seed = int(_number(seed, "seed"))
+    param_1 = max(-1, min(1, mt.number(param_1, "param_1")))
+    param_2 = max(-1, min(1, mt.number(param_2, "param_2")))
+    seed = int(mt.number(seed, "seed"))
 
     raw_colors = _step_colors(sand_colors)
-    colors = {k: _color(raw_colors[k - 1] if k <= len(raw_colors) else None,
+    colors = {k: mt.color(raw_colors[k - 1] if k <= len(raw_colors) else None,
                         f"sand_colors[{k - 1}]", _SAND_COLOR)
               for k in range(1, steps + 1)}
     cuts = _step_cuts(cut_geos)
@@ -1051,11 +970,11 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
         except ValueError as error:
             raise ValueError(f"cut_geos (step {k}): {error}") from error
     mode = _mode(method)
-    resolution = max(0, min(10, _number(resolution, "resolution")))
-    crater = max(0, min(10, _number(crater, "crater")))
-    rounding = max(0, min(10, _number(rounding, "rounding")))
-    wall_color = _color(wall_color, "wall_color", (174, 193, 192))
-    floor_color = _color(floor_color, "floor_color", (132, 135, 132))
+    resolution = max(0, min(10, mt.number(resolution, "resolution")))
+    crater = max(0, min(10, mt.number(crater, "crater")))
+    rounding = max(0, min(10, mt.number(rounding, "rounding")))
+    wall_color = mt.color(wall_color, "wall_color", (174, 193, 192))
+    floor_color = mt.color(floor_color, "floor_color", (132, 135, 132))
 
     # Separate coincident render faces without changing the solved sand volumes.
     clearance = min(0.01 * min(length, width, height),
@@ -1165,7 +1084,7 @@ def _experiment(layout, param_1, param_2, cut_geos, hole_size, seed, length, wid
         groups, cache_id, doc=doc, force=force, palette=palette, root=_ROOT,
         transparencies=dict.fromkeys(walls, 0.82), shadowless=walls,
     )
-    _remove_unused_layers(doc, _ROOT, [name for name, *_ in palette.values()])
+    mt.remove_unused_layers(doc, _ROOT, [name for name, *_ in palette.values()])
     return mode, perf_counter() - start
 
 
@@ -1197,20 +1116,10 @@ def _report(times):
     return "\n".join(lines)
 
 
-def _update(value):
-    """State of the ``update`` input; unconnected (None) means True."""
-    value = getattr(value, "Value", value)
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return value.strip().lower() not in ("false", "0", "no", "off", "")
-    return bool(value)
-
-
 @wraps(_experiment)
 def experiment(*args, **kwargs):
     times = _times(kwargs.get("cache_id", "assignment03"))
-    if not _update(kwargs.pop("update", True)):
+    if not mt.flag(kwargs.pop("update", True)):
         # Paused: neither solve nor touch the document; setting update to
         # True again re-solves the component with the current inputs.
         report = "Update paused (update = False).\n" + _report(times)
