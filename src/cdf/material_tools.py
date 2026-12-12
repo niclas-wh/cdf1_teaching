@@ -230,6 +230,19 @@ def vector(value, name, doc=None):
     raise ValueError(f"{name} expects a vector (got {type(item).__name__}).")
 
 
+def solids(value, name, doc=None):
+    """Breps and meshes of an input (extrusions and surfaces become Breps)."""
+    found = []
+    for item in flatten(value):
+        item = _geometry(item, name, doc)
+        if isinstance(item, (rg.Extrusion, rg.Surface)):
+            item = item.ToBrep()
+        if not isinstance(item, (rg.Brep, rg.Mesh)) or not item.IsValid:
+            raise ValueError(f"{name} expects valid Breps or meshes (got {type(item).__name__}).")
+        found.append(item)
+    return found
+
+
 # =============================================================================
 # Grasshopper components
 # =============================================================================
