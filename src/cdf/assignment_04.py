@@ -9,7 +9,7 @@ inputs Item Access. Outputs: ``out`` (report) and ``geo`` (preview)::
         length, width, wall_height, clay_height, clay_geo, tools, toolpaths,
         show_tools, show_tool_vol, show_paths, show_path_tools, cut, show_cut,
         path_resolution, time, wall_color, floor_color, clay_color, cut_color,
-        update, cache, ghenv,
+        update, cache, ghenv, carving_rests,
     )
 
 The box starts with a corner at 0,0,0 and extends in positive X, Y and Z:
@@ -21,31 +21,41 @@ render faces), so the clay keeps the exact box coordinates.
 ``clay_geo`` (optional): external clay, closed Breps or meshes (also
 extrusions or referenced Rhino objects). Then no box is drawn and the box
 inputs are ignored; with any mesh all clay is cut as meshes.
-``tools`` takes the outputs of tool blocks, ``toolpaths`` those of toolpath
-blocks (see ``tool_management``); every toolpath needs a tool with its
-``tool_num``. Boolean Toggles (unconnected = True): ``show_tools`` shows
-the tools (profile, tcp, axis), ``show_tool_vol`` additionally the solids
-of volume tools, ``show_paths`` the toolpaths and ``show_path_tools`` the
-tool at the start and the end of every toolpath and, while it cuts, at its
-current position, each in its plane (with the plane as a cross of arrows).
+``tools`` takes the outputs of tool blocks (a closed curve, optionally
+revolved into a solid, or a closed solid Brep used directly), ``toolpaths``
+those of toolpath blocks (see ``tool_management``); ``path_geo`` may be a
+curve or a point for a stationary tool placement. Point toolpaths need a
+volume tool to cut. Every toolpath needs a tool with its ``tool_num``.
+Boolean Toggles (unconnected = True):
+``show_tools`` shows profiles and tool frames, ``show_tool_vol`` shows
+generated or directly supplied solids, ``show_paths`` shows toolpaths and
+``show_path_tools`` shows the tool at each path end and, while it cuts, at
+its current position, each in its plane (with the plane as a cross of arrows).
 Tools, their toolpaths and path tools get the colour of the tool, the tcp
 is black.
 ``cut`` (Boolean Toggle, unconnected = False): every toolpath with a
 connected tool cuts its cutter (``tool_management.cutter``: a loft through
-the tool along the path, for volume tools plus their solids) out of the
+the tool along the path, or a union of positioned copies for a directly
+supplied solid) out of the
 clay by a Boolean difference; clay faces on a cutter form the cut faces.
 ``path_resolution`` (whole number >= 0, unconnected = 23) is the number of
 tool positions between start and end of every cutter; 0: start and end
-only (a straight path with constant angles always uses start and end only;
-a closed path, whose start and end coincide, needs at least 2 and is
-skipped with a warning otherwise).
+only (a straight path with constant angles uses just those two positions
+for profile tools). Copies of a directly supplied solid must overlap into
+one closed cutter, so increase the resolution if needed. A closed path,
+whose start and end coincide, needs at least 2 and is skipped with a warning
+otherwise.
 ``time`` (0-1 in steps of 0.01, unconnected = 1): the toolpaths cut one
 after the other in input order at constant speed (shares of time
 proportional to their lengths); 0: no cut yet, 1: all cuts done. Complete
 cutters and the clay after complete toolpaths are kept between solutions,
-so moving ``time`` only repeats the cut of the current toolpath.
+so moving ``time`` only repeats the cut of the current toolpath. Point
+placements have zero duration and are applied when the timeline reaches them.
 ``show_cut`` (Boolean Toggle, unconnected = False) shows the cutters (up
 to ``time``), transparent in the colour of their tool.
+``carving_rests`` (Boolean Toggle, unconnected = False) shows all pieces
+of carved clay when True. When False, only the largest-volume piece and its
+cut faces are kept.
 ``wall_color``, ``floor_color``, ``clay_color`` and ``cut_color`` (e.g.
 Colour Swatches, optional) set the layer and material colour of walls,
 floor, clay and cut faces. The alpha of every colour (also of the tools)
@@ -189,6 +199,24 @@ def _difference(clay, cutters, tolerance):
     return list(result), True
 
 
+def _largest_piece(clay):
+    """Keep the one clay piece with the greatest enclosed volume."""
+    if len(clay) < 2:
+        return clay
+    largest, largest_volume = None, float("-inf")
+    for item in clay:
+        properties = rg.VolumeMassProperties.Compute(item)
+        if properties is None:
+            raise RuntimeError("Could not compute the volume of a carved clay piece.")
+        try:
+            volume = properties.Volume
+        finally:
+            properties.Dispose()
+        if volume > largest_volume:
+            largest, largest_volume = item, volume
+    return [largest]
+
+
 def _touches(point, cutters, mesh, limit):
     """Whether ``point`` lies within ``limit`` of one of the cutters."""
     for cutter in cutters:
@@ -266,19 +294,26 @@ def _split(clay, cutters, tolerance):
     return body, cut
 
 
-def _fractions(lengths, time):
+def _fractions(lengths, time, instantaneous=None):
     """Cut fraction (0-1) of every toolpath at ``time``, constant speed."""
     if time >= 1:
         return [1.0] * len(lengths)
+    if instantaneous is None:
+        instantaneous = [False] * len(lengths)
     progress, fractions = time * sum(lengths), []
-    for length in lengths:
-        fractions.append(0.0 if length <= 0 else min(1.0, max(0.0, progress / length)))
+    for length, instant in zip(lengths, instantaneous):
+        if length <= 0:
+            fractions.append(1.0 if instant and time > 0 and progress >= 0 else 0.0)
+        else:
+            fractions.append(min(1.0, max(0.0, progress / length)))
         progress -= length
     return fractions
 
 
 def _tool_key(tool):
-    return (tool.profile.DataCRC(0), tool.tcp.X, tool.tcp.Y, tool.tcp.Z,
+    profile_key = (("profile", tool.profile.DataCRC(0)) if tool.profile is not None
+                   else ("solid", tuple(solid.DataCRC(0) for solid in tool.solids)))
+    return (profile_key, tool.tcp.X, tool.tcp.Y, tool.tcp.Z,
             tool.axis.X, tool.axis.Y, tool.axis.Z, getattr(tool, "volume", False))
 
 
@@ -323,7 +358,8 @@ def _tool_layers(tool_set, paths, cutters, current, show_tools, show_tool_vol, s
         for num, tool in tool_set.items():
             base = f"Tools::Tool_{num}::"
             clear_tool = 1 - _alpha(tool)
-            add(f"tool_{num}_profile", base + "Profile", [tool.profile], tool.color, clear_tool)
+            if tool.profile is not None:
+                add(f"tool_{num}_profile", base + "Profile", [tool.profile], tool.color, clear_tool)
             if show_tool_vol:
                 add(f"tool_{num}_volume", base + "Volume", list(getattr(tool, "solids", ())),
                     tool.color, clear_tool)
@@ -343,7 +379,8 @@ def _tool_layers(tool_set, paths, cutters, current, show_tools, show_tool_vol, s
         if show_paths:
             add(f"paths_{num}", base + "Paths", [path.path for path in group], rgb, 1 - alpha)
         if show_path_tools and tool is not None:
-            size = 0.5 * tool.profile.GetBoundingBox(True).Diagonal.Length or 1.0
+            geometry = tool.profile if tool.profile is not None else tool.solids[0]
+            size = 0.5 * geometry.GetBoundingBox(True).Diagonal.Length or 1.0
             planes = [plane for path in group for plane in tm.end_frames(path)]
             planes += current.get(num, [])
             copies = [tm.place_tool(tool, plane) for plane in planes]
@@ -375,8 +412,8 @@ def experiment(length, width, wall_height, clay_height, clay_geo=None, tools=Non
                toolpaths=None, show_tools=True, show_tool_vol=True, show_paths=True,
                show_path_tools=True, cut=False, show_cut=False, path_resolution=None,
                time=None, wall_color=None, floor_color=None, clay_color=None,
-               cut_color=None, update=True, cache=True, ghenv=None, *, doc=None,
-               force=False):
+               cut_color=None, update=True, cache=True, ghenv=None,
+               carving_rests=False, *, doc=None, force=False):
     """Build box or clay, cut it along the toolpaths up to ``time``, cache or
     preview everything; return (report, geometry)."""
     cache_id = mt.component_id(ghenv, "assignment04")
@@ -436,7 +473,11 @@ def experiment(length, width, wall_height, clay_height, clay_geo=None, tools=Non
     # Progress of the toolpaths with a tool, in input order.
     time = 1.0 if time is None else round(min(1.0, max(0.0, mt.number(time, "time"))), 2)
     active = [(path, tool_set[path.tool_num]) for path in paths if path.tool_num in tool_set]
-    fractions = _fractions([path.path.GetLength() for path, _ in active], time)
+    fractions = _fractions(
+        [tm.path_length(path) for path, _ in active],
+        time,
+        [isinstance(path.path, rg.Point) for path, _ in active],
+    )
     current = {}  # tool num -> planes of the tools that are cutting now
     if mt.flag(show_path_tools):
         for (path, _), f in zip(active, fractions):
@@ -477,6 +518,8 @@ def experiment(length, width, wall_height, clay_height, clay_geo=None, tools=Non
         if len(applied) > complete:  # the toolpath that is cutting now
             cut_clay, ok_now = _difference(cut_clay, applied[complete][1], tolerance)
             ok = ok and ok_now
+        if not mt.flag(carving_rests, False):
+            cut_clay = _largest_piece(cut_clay)
         if not ok:
             mt.warn(ghenv, "A Boolean difference gave no clay (it failed or everything "
                     "was cut away); that cut is left out.")

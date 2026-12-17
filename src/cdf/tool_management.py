@@ -15,10 +15,11 @@ Block "toolpath" (no Type Hints, all inputs Item Access; output ``toolpath``)::
     )
 
 Inputs: ``num`` / ``tool_num`` whole number >= 0 (e.g. a Panel), ``tool_geo``
-and ``path_geo`` one curve (``tool_geo`` closed and planar; an almost
-closed curve is closed within the Rhino tolerance), ``tcp`` (tool center point) one point, ``axis``
+one closed planar curve or one closed solid Brep, ``path_geo`` one curve or
+one point,
+``tcp`` (tool center point) one point, ``axis``
 one vector from the tcp along the tool axis (unconnected: +Y, half the
-size of the profile), ``color`` a Colour Swatch, its alpha included
+size of the profile or solid), ``color`` a Colour Swatch, its alpha included
 (unconnected: opaque dark grey), ``volume`` a Boolean Toggle (unconnected:
 False; see below),
 angles in degrees (unconnected = 0). Curves, points and vectors may be
@@ -28,8 +29,8 @@ Data format: the first item of an output is a Python data object (``Tool``
 or ``Toolpath``), which Grasshopper passes on by reference, without copying
 or converting it; the other items are geometry for the Grasshopper preview:
 
-* ``tool``: [Tool, profile curve (volume: solids), tcp Point3d, axis Line]
-* ``toolpath``: [Toolpath, path curve]
+* ``tool``: [Tool, profile curve or solid Brep, tcp Point3d, axis Line]
+* ``toolpath``: [Toolpath, path curve or point]
 
 The data objects are not iterable, so Grasshopper keeps each as one item.
 ``read_tools`` / ``read_toolpaths`` pick them out of the (merged) lists at
@@ -47,10 +48,15 @@ the rotated axes: ``lead`` rotates about X (positive: the handle trails
 against the feed), ``tilt`` about the path tangent and ``spin`` about the
 tool axis Y.
 
-``volume`` True turns the tool into a solid: the profile spun about the
-axis line through the tcp (in the plane of the profile). A profile that
-crosses the axis sweeps the union of itself and its mirror image; this
-union is the silhouette of the solid.
+For a curve input, ``volume`` True turns the tool into a solid: the profile
+spun about the axis line through the tcp (in the plane of the profile). A
+profile that crosses the axis sweeps the union of itself and its mirror image;
+this union is the silhouette of the solid.
+A solid Brep input is used directly, without revolving a curve; the
+``volume`` toggle only applies to curve inputs. Its geometry is defined in
+the tool's drawn position relative to ``tcp`` and ``axis``.
+Along a toolpath, copies at the sampled tool positions are unioned to make
+the cutter; increase ``path_resolution`` if the copies do not overlap.
 
 ``cutter`` builds the bodies a tool sweeps along a toolpath (or along its
 first ``fraction`` of the length): a loft through the tool placed at the
@@ -61,7 +67,10 @@ a closed loft without caps). A volume tool lofts its silhouette and closes
 the loft with half solids behind the start and ahead of the end position
 (one joined Brep; if joining fails, the capped loft plus the whole solids
 at both ends). This is exact for an axis across the path and an
-approximation for a strong lead.
+approximation for a strong lead. For a direct solid input, the positioned
+solids are unioned; they must overlap into one closed Brep.
+For a point input, the tool stays at that point in the default XY tool
+orientation (with the toolpath angles applied); cutting requires a volume tool.
 """
 
 import math
@@ -86,31 +95,32 @@ _ANGLES = ("lead_start", "lead_end", "tilt_start", "tilt_end", "spin_start", "sp
 # =============================================================================
 
 class Tool:
-    """Data of a tool block: number, profile curve, tcp, axis vector, colour
-    (r, g, b), alpha (0 transparent - 1 opaque), volume flag, the closed
-    curves a cutter lofts (``sections``: the profile or the silhouette) and
-    the solids of a volume tool, all in the drawn position."""
+    """Data of a tool block: number, profile curve or direct solid, tcp, axis
+    vector, colour (r, g, b), alpha (0 transparent - 1 opaque), volume flag,
+    the closed curves a cutter lofts (``sections``: the profile or the
+    silhouette) and the solids of a volume tool, all in the drawn position."""
 
     cdf_type = "tool"
     __slots__ = ("num", "profile", "tcp", "axis", "color", "alpha", "volume",
-                 "sections", "solids", "caps")
+                 "sections", "solids", "caps", "direct_solid")
 
     def __init__(self, num, profile, tcp, axis, color, alpha=1.0, volume=False,
-                 sections=None, solids=(), caps=((), ())):
+                 sections=None, solids=(), caps=((), ()), direct_solid=False):
         self.num, self.profile, self.tcp, self.axis = num, profile, tcp, axis
         self.color, self.alpha, self.volume = color, alpha, volume
         self.sections = [profile] if sections is None else sections
         self.solids = list(solids)
         # (front, back): half solids of revolution ahead of / behind the tool.
         self.caps = caps
+        self.direct_solid = direct_solid
 
     def __repr__(self):
         return f"Tool {self.num}"
 
 
 class Toolpath:
-    """Data of a toolpath block: path curve, tool number and the (start, end)
-    angles lead, tilt and spin in degrees."""
+    """Data of a toolpath block: path curve or point, tool number and the
+    (start, end) angles lead, tilt and spin in degrees."""
 
     cdf_type = "toolpath"
     __slots__ = ("path", "tool_num", "lead", "tilt", "spin")
@@ -189,14 +199,31 @@ def frame(path, t, lead=0.0, tilt=0.0, spin=0.0):
 
 def end_frames(toolpath):
     """Tool planes at the start and the end of a Toolpath."""
+    if isinstance(toolpath.path, rg.Point):
+        return [frame_at(toolpath, 1.0)]
     domain = toolpath.path.Domain
     return [frame(toolpath.path, t, toolpath.lead[i], toolpath.tilt[i], toolpath.spin[i])
             for i, t in enumerate((domain.T0, domain.T1))]
 
 
+def path_length(toolpath):
+    """Length of a curve path; a point path has zero length."""
+    return 0.0 if isinstance(toolpath.path, rg.Point) else toolpath.path.GetLength()
+
+
 def frame_at(toolpath, f):
     """Tool plane at the length fraction ``f`` (0-1) of a Toolpath, angles
     linear between their start and end values."""
+    if isinstance(toolpath.path, rg.Point):
+        x, y, z = rg.Vector3d.XAxis, rg.Vector3d.YAxis, rg.Vector3d.ZAxis
+        angles = (a + (b - a) * f for a, b in
+                  (toolpath.lead, toolpath.tilt, toolpath.spin))
+        for angle, index in zip(angles, (0, 2, 1)):
+            if angle:
+                rotation = rg.Transform.Rotation(math.radians(angle), (x, y, z)[index],
+                                                 rg.Point3d.Origin)
+                x, y, z = rotation * x, rotation * y, rotation * z
+        return rg.Plane(toolpath.path.Location, x, y)
     ok, t = toolpath.path.NormalizedLengthParameter(f)
     if not ok:
         raise RuntimeError(f"Could not divide the toolpath of tool {toolpath.tool_num}.")
@@ -209,9 +236,15 @@ def _placement(tool, plane):
 
 
 def place_tool(tool, plane):
-    """Copy of the profile of a Tool with its tcp and axis on ``plane``."""
+    """Copy of a Tool's profile or solid with its tcp and axis on ``plane``."""
+    xform = _placement(tool, plane)
+    if getattr(tool, "direct_solid", False):
+        copy = tool.solids[0].DuplicateBrep()
+        if not copy.Transform(xform):
+            raise RuntimeError(f"Could not place solid tool {tool.num}.")
+        return copy
     copy = tool.profile.DuplicateCurve()
-    copy.Transform(_placement(tool, plane))
+    copy.Transform(xform)
     return copy
 
 
@@ -327,11 +360,26 @@ def cutter(toolpath, tool, tolerance, between=PATH_RESOLUTION, fraction=1.0):
     ``fraction`` of the length (see module docstring); [] while the cut is
     still shorter than 10 tolerances."""
     path = toolpath.path
+    if isinstance(path, rg.Point):
+        if fraction <= 0:
+            return []
+        if not getattr(tool, "volume", False) or not tool.solids:
+            raise ValueError("A point toolpath needs a volume tool.")
+        xform = _placement(tool, frame_at(toolpath, fraction))
+        copies = [solid.DuplicateBrep() for solid in tool.solids]
+        for copy in copies:
+            if not copy.Transform(xform):
+                raise RuntimeError(f"Could not place tool {tool.num} at its point toolpath.")
+        if any(not copy.IsValid or not copy.IsSolid for copy in copies):
+            raise RuntimeError(f"Could not build the point cutter of tool {tool.num}.")
+        return copies
     if fraction * path.GetLength() <= 10 * tolerance:
         return []
     closed = path.IsClosed and fraction >= 1
+    direct_solid = getattr(tool, "direct_solid", False)
     constant = all(a == b for a, b in (toolpath.lead, toolpath.tilt, toolpath.spin))
-    if constant and not path.IsClosed and path.IsLinear(tolerance):
+    if (not direct_solid and constant and not path.IsClosed
+            and path.IsLinear(tolerance)):
         count = 1  # intermediate positions would not change the body
     else:
         count = between + 1
@@ -343,6 +391,22 @@ def cutter(toolpath, tool, tolerance, between=PATH_RESOLUTION, fraction=1.0):
                          "path_resolution >= 2; it does not cut.")
     xforms = [_placement(tool, frame_at(toolpath, fraction * i / count))
               for i in range(count if closed else count + 1)]
+    if direct_solid:
+        copies = []
+        for xform in xforms:
+            solid = tool.solids[0].DuplicateBrep()
+            if not solid.Transform(xform):
+                raise RuntimeError(f"Could not place solid tool {tool.num} along its toolpath.")
+            copies.append(solid)
+        result = rg.Brep.CreateBooleanUnion(Array[rg.Brep](copies), tolerance)
+        if (not result or len(result) != 1
+                or any(not item.IsValid or not item.IsSolid for item in result)):
+            raise RuntimeError(
+                f"Could not union the positioned solid tool {tool.num}; "
+                "check the solid and increase path_resolution."
+            )
+        return list(result)
+
     sections, solids, (front, back) = _volume_parts(tool, tolerance)
     lofts = []
     for section in sections:
@@ -391,13 +455,36 @@ def _clear_old_cache(ghenv):
 # =============================================================================
 
 def tool(num, tool_geo, tcp, axis=None, color=None, volume=None, ghenv=None, *, doc=None):
-    """Output of the tool block: [Tool, profile curve or solids, tcp, axis line]."""
+    """Output of the tool block: [Tool, profile curve or solid, tcp, axis line]."""
     from . import layer
 
     _clear_old_cache(ghenv)
     tolerance = layer._document(doc).ModelAbsoluteTolerance
     num = mt.integer(num, "num", 0)
-    profile = mt.curve(tool_geo, "tool_geo", doc).DuplicateCurve()
+    geometry = mt.geometry(tool_geo, "tool_geo", doc)
+    curve_types = (rg.Curve, rg.Line, rg.Circle, rg.Arc, rg.Polyline,
+                   rg.Rectangle3d, rg.Ellipse)
+    if not isinstance(geometry, curve_types):
+        bodies = mt.solids(geometry, "tool_geo", doc)
+        if len(bodies) != 1:
+            raise ValueError(f"tool_geo expects exactly one solid Brep (got {len(bodies)}).")
+        solid = bodies[0]
+        if not isinstance(solid, rg.Brep) or not solid.IsSolid:
+            raise ValueError("tool_geo expects a closed solid Brep.")
+        solid = solid.DuplicateBrep()
+        center = mt.point(tcp, "tcp", doc)
+        direction = (rg.Vector3d(0, 1, 0) if axis is None
+                     else mt.vector(axis, "axis", doc))
+        if direction.Length <= 1e-9:
+            raise ValueError("axis must not be a zero vector.")
+        if abs(direction.Z) > (1 - 1e-6) * direction.Length:
+            raise ValueError("axis must not point along Z (the feed direction).")
+        rgb, alpha = mt.color_alpha(color, "color", TOOL_COLOR)
+        data = Tool(num, None, center, direction, rgb, alpha, True, (), (solid,),
+                    ((), ()), direct_solid=True)
+        return [data, solid, center, rg.Line(center, center + direction)]
+
+    profile = mt.curve(geometry, "tool_geo", doc).DuplicateCurve()
     if not profile.IsClosed and not (profile.MakeClosed(tolerance) and profile.IsClosed):
         raise ValueError("tool_geo must be a closed curve.")
     if not profile.IsPlanar(tolerance):
@@ -423,13 +510,17 @@ def tool(num, tool_geo, tcp, axis=None, color=None, volume=None, ghenv=None, *, 
 
 def toolpath(tool_num, path_geo, lead_start=None, lead_end=None, tilt_start=None,
              tilt_end=None, spin_start=None, spin_end=None, ghenv=None, *, doc=None):
-    """Output of the toolpath block: [Toolpath, path curve]."""
+    """Output of the toolpath block: [Toolpath, path curve or point]."""
     _clear_old_cache(ghenv)
     num = mt.integer(tool_num, "tool_num", 0)
     angles = {key: 0.0 if value is None else mt.number(value, key)
               for key, value in zip(_ANGLES, (lead_start, lead_end, tilt_start,
                                                tilt_end, spin_start, spin_end))}
-    path = mt.curve(path_geo, "path_geo", doc).DuplicateCurve()
+    geometry = mt.geometry(path_geo, "path_geo", doc)
+    if isinstance(geometry, (rg.Point, rg.Point3d, str)):
+        path = rg.Point(mt.point(geometry, "path_geo", doc))
+    else:
+        path = mt.curve(geometry, "path_geo", doc).DuplicateCurve()
     data = Toolpath(path, num, *((angles[f"{name}_start"], angles[f"{name}_end"])
                                  for name in ("lead", "tilt", "spin")))
     return [data, path]

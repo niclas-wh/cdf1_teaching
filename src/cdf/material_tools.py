@@ -173,6 +173,14 @@ def _geometry(item, name, doc):
     return item
 
 
+def geometry(value, name, doc=None):
+    """The one geometry of an input, including Grasshopper goo and Rhino objects."""
+    found = list(flatten(value))
+    if len(found) != 1:
+        raise ValueError(f"{name} expects exactly one geometry (got {len(found)}).")
+    return _geometry(found[0], name, doc)
+
+
 def curves(value, name, doc=None):
     """Curves of an input: curves of any kind, Guids, goo, lists and trees."""
     for item in flatten(value):
