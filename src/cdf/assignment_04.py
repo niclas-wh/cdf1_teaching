@@ -403,6 +403,260 @@ def _alpha(tool):
     """Alpha of a tool (tools of earlier module versions are opaque)."""
     return getattr(tool, "alpha", 1.0)
 
+# =============================================================================
+# Volumetric clay (fast preview instead of Boolean differences)
+# =============================================================================
+# The clay is a grid of signed distances (negative: inside). A tool stroke is
+# a distance function as well; cutting is max(clay, -stroke). The surface
+# (distance 0) becomes a mesh only at the end.
+
+_FIELDS = {}  # clay grid after the strokes of the first tool, per component
+
+
+def _xyz(item):
+    return (item.X, item.Y, item.Z)
+
+
+def _tool_distance(tool):
+    """(distance function of local x, y, z; centre; half size) of a volume
+    tool in its reference frame: an ellipsoid or a profile spun about Y."""
+    import numpy as np
+
+    if not getattr(tool, "volume", False) or not tool.solids:
+        raise ValueError(f"volumetric needs a volume tool (tool {tool.num}).")
+    to_local = rg.Transform.PlaneToPlane(tm.reference_plane(tool.tcp, tool.axis),
+                                         rg.Plane.WorldXY)
+    solid = tool.solids[0].DuplicateBrep()
+    solid.Transform(to_local)
+    box = solid.GetBoundingBox(True)
+    center, half = np.array(_xyz(box.Center)), 0.5 * np.array(_xyz(box.Diagonal))
+    volume = abs(rg.VolumeMassProperties.Compute(solid).Volume)
+    if abs(volume / (4 / 3 * np.pi * half.prod()) - 1) < 0.01:
+        a, b, c = half
+
+        def ellipsoid(x, y, z):
+            k = np.sqrt((x / a) ** 2 + (y / b) ** 2 + (z / c) ** 2)
+            g = np.sqrt((x / a ** 2) ** 2 + (y / b ** 2) ** 2 + (z / c ** 2) ** 2)
+            return k * (k - 1) / np.maximum(g, 1e-9)
+        return ellipsoid, center, half
+
+    if tool.direct_solid:
+        raise ValueError(f"volumetric cannot use the solid of tool {tool.num}; "
+                         "use impact_tool or a spun profile.")
+    # Table of signed distances to the silhouette over (radius, height).
+    step = float(half.max()) / 60
+    low, high = center[1] - half[1] - 8 * step, center[1] + half[1] + 8 * step
+    radii = np.arange(0, half[0] + 8 * step, step)
+    heights = np.arange(low, high, step)
+    r, y = np.meshgrid(radii, heights, indexing="ij")
+    table = np.full(r.shape, np.inf)
+    for section in tool.sections:
+        outline = section.DuplicateCurve()
+        outline.Transform(to_local)
+        points = np.array([_xyz(outline.PointAt(t)) for t in outline.DivideByCount(120, True)])
+        px, py = points[:, 0], points[:, 1]
+        qx, qy = np.roll(px, -1), np.roll(py, -1)
+        ex, ey = qx - px, qy - py
+        dx, dy = r[..., None] - px, y[..., None] - py
+        s = np.clip((dx * ex + dy * ey) / np.maximum(ex * ex + ey * ey, 1e-12), 0, 1)
+        distance = np.sqrt(((dx - s * ex) ** 2 + (dy - s * ey) ** 2).min(-1))
+        crosses = (py > y[..., None]) != (qy > y[..., None])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            hit = crosses & (r[..., None] < ex * dy / ey + px)
+        inside = hit.sum(-1) % 2 == 1
+        table = np.minimum(table, np.where(inside, -distance, distance))
+
+    def spun(x, y, z):
+        u = np.clip(np.sqrt(x * x + z * z) / step, 0, len(radii) - 1.001)
+        v = np.clip((y - low) / step, 0, len(heights) - 1.001)
+        i, j = u.astype(np.intp), v.astype(np.intp)
+        u, v = u - i, v - j
+        return ((table[i, j] * (1 - u) + table[i + 1, j] * u) * (1 - v)
+                + (table[i, j + 1] * (1 - u) + table[i + 1, j + 1] * u) * v)
+    return spun, np.array([0.0, 0.0, 0.0]), np.array([half[0], np.abs([low, high]).max(), half[0]])
+
+
+def _cut_stroke(field, origin, size, shape, toolpath, fraction):
+    """Subtract the stroke of a tool along the toolpath from the grid."""
+    import numpy as np
+
+    distance, center, half = shape
+    path = toolpath.path
+    constant = all(a == b for a, b in (toolpath.lead, toolpath.tilt, toolpath.spin))
+    if isinstance(path, rg.Point) or (constant and path.IsLinear(1e-3)):
+        count = 1
+    else:
+        count = max(1, int(np.ceil(fraction * path.GetLength() / (4 * size))))
+    frames = []
+    for i in range(count + 1):
+        plane = tm.frame_at(toolpath, fraction * i / count)
+        axes = np.array([_xyz(plane.XAxis), _xyz(plane.YAxis), _xyz(plane.ZAxis)])
+        frames.append((np.array(_xyz(plane.Origin)) + center @ axes, axes))
+    for (p, a), (q, b) in zip(frames, frames[1:]):
+        reach = np.maximum((half[:, None] * np.abs(a)).sum(0), (half[:, None] * np.abs(b)).sum(0))
+        first = np.floor((np.minimum(p, q) - reach - origin) / size).astype(int) - 2
+        last = np.ceil((np.maximum(p, q) + reach - origin) / size).astype(int) + 3
+        first, last = np.maximum(first, 0), np.minimum(last, field.shape)
+        if (first >= last).any():
+            continue
+        d = [(origin[k] + size * np.arange(first[k], last[k]) - p[k]).reshape(
+            [-1 if n == k else 1 for n in range(3)]) for k in range(3)]
+        move = q - p
+        s = np.clip(sum(d[k] * move[k] for k in range(3)) / max(move @ move, 1e-12), 0, 1)
+        d = [d[k] - s * move[k] for k in range(3)]
+        turn = b - a
+        local = [sum(d[k] * (a[n, k] + s * turn[n, k] if abs(turn[n, k]) > 1e-9 else a[n, k])
+                     for k in range(3)) for n in range(3)]
+        part = field[first[0]:last[0], first[1]:last[1], first[2]:last[2]]
+        np.maximum(part, -distance(*local), out=part)
+
+
+def _drop_loose(field, size):
+    """Remove clay without a connection to the bottom of the block."""
+    import numpy as np
+
+    solid = field < 0
+    start = int(np.argmax(solid.any((0, 1))))
+    kept = np.zeros_like(solid)
+    kept[:, :, start:] = np.logical_and.accumulate(solid[:, :, start:], axis=2)
+    while True:
+        grown = kept.copy()
+        for axis in range(3):
+            low = [slice(None)] * 3
+            high = [slice(None)] * 3
+            low[axis], high[axis] = slice(None, -1), slice(1, None)
+            low, high = tuple(low), tuple(high)
+            grown[high] |= kept[low]
+            grown[low] |= kept[high]
+        grown &= solid
+        if np.count_nonzero(grown) == np.count_nonzero(kept):
+            break
+        kept = grown
+    field[solid & ~kept] = 0.5 * size
+
+
+def _surface(field, origin, size):
+    """(vertices, quads) of the surface where the distances are 0."""
+    import numpy as np
+
+    solid = field < 0
+    corners = [(i, j, k) for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+    nx, ny, nz = field.shape
+    filled = np.zeros((nx - 1, ny - 1, nz - 1), np.int8)
+    for i, j, k in corners:
+        filled += solid[i:nx - 1 + i, j:ny - 1 + j, k:nz - 1 + k]
+    cells = np.argwhere((filled > 0) & (filled < 8))
+    number = np.full(filled.shape, -1, np.int32)
+    number[tuple(cells.T)] = np.arange(len(cells))
+    total, hits = np.zeros((len(cells), 3)), np.zeros(len(cells))
+    for corner in corners:
+        for axis in range(3):
+            if corner[axis]:
+                continue
+            other = list(corner)
+            other[axis] = 1
+            f = field[tuple((cells + corner).T)].astype(float)
+            g = field[tuple((cells + other).T)].astype(float)
+            cross = (f < 0) != (g < 0)
+            point = np.tile(np.array(corner, float), (len(cells), 1))
+            point[cross, axis] = f[cross] / (f[cross] - g[cross])
+            total[cross] += point[cross]
+            hits += cross
+    vertices = origin + size * (cells + total / hits[:, None])
+    quads = []
+    for axis in range(3):
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        low, high = [slice(None)] * 3, [slice(None)] * 3
+        low[axis], high[axis] = slice(None, -1), slice(1, None)
+        low, high = solid[tuple(low)], solid[tuple(high)]
+        edges = np.argwhere(low != high)
+        edges = edges[(edges[:, u] > 0) & (edges[:, v] > 0)]
+        du, dv = np.eye(3, dtype=int)[u], np.eye(3, dtype=int)[v]
+        quad = np.stack([number[tuple((edges - s).T)] for s in (du + dv, dv, 0 * du, du)], 1)
+        outward = low[tuple(edges.T)]
+        quad[~outward] = quad[~outward][:, ::-1]
+        quads.append(quad)
+    return vertices, np.vstack(quads)
+
+
+def _rhino_mesh(vertices, quads):
+    """Rhino mesh of numpy vertices and quads (copied as memory blocks)."""
+    import ctypes
+
+    import numpy as np
+    from System.Collections.Generic import IEnumerable
+    from System.Runtime.InteropServices import GCHandle, GCHandleType
+
+    used, quads = np.unique(quads, return_inverse=True)
+    quads = np.ascontiguousarray(quads.reshape(-1, 4), np.int32)
+    vertices = np.ascontiguousarray(vertices[used], np.float32)
+
+    def copied(kind, data):
+        array = Array.CreateInstance(kind, len(data))
+        handle = GCHandle.Alloc(array, GCHandleType.Pinned)
+        try:
+            ctypes.memmove(handle.AddrOfPinnedObject().ToInt64(), data.ctypes.data, data.nbytes)
+        finally:
+            handle.Free()
+        return array
+
+    mesh = rg.Mesh()
+    # Pick the overload explicitly: pythonnet would choose Point3d.
+    mesh.Vertices.AddVertices.Overloads[IEnumerable[rg.Point3f]](copied(rg.Point3f, vertices))
+    mesh.Faces.AddFaces(copied(rg.MeshFace, quads))
+    mesh.Normals.ComputeNormals()
+    return mesh
+
+
+def _volume_cut(clay, active, fractions, carving_rests, cache_id, clay_key):
+    """([clay meshes], [cut face meshes]) of a clay block cut volumetrically."""
+    import numpy as np
+
+    box = rg.BoundingBox.Empty
+    for item in clay:
+        box.Union(item.GetBoundingBox(True))
+    low, high = np.array(_xyz(box.Min)), np.array(_xyz(box.Max))
+    if len(clay) != 1 or abs(abs(rg.VolumeMassProperties.Compute(clay[0]).Volume)
+                             / (high - low).prod() - 1) > 1e-3:
+        raise ValueError("volumetric needs one rectangular block of clay.")
+    size = float((high - low).max()) / 200  # voxel size
+    origin = low - 2.5 * size
+    shape = np.ceil((high - low) / size).astype(int) + 6
+    axes = [origin[k] + size * np.arange(shape[k]) for k in range(3)]
+
+    def block(x, y, z):
+        return np.maximum(np.maximum(np.maximum(low[0] - x, x - high[0]),
+                                     np.maximum(low[1] - y, y - high[1])),
+                          np.maximum(low[2] - z, z - high[2]))
+
+    strokes = [(path, tool, f) for (path, tool), f in zip(active, fractions) if f > 0]
+    first = [s for s in strokes if s[1] is strokes[0][1]] if strokes else []
+    rest = [s for s in strokes if s[1] is not strokes[0][1]]
+    shapes = {id(tool): _tool_distance(tool) for tool in {id(s[1]): s[1] for s in strokes}.values()}
+    # The carved clay is kept, so changed impacts only repeat the impacts.
+    key = (clay_key, size, tuple((path.path.DataCRC(0), path.lead, path.tilt, path.spin,
+                                  _tool_key(tool), f) for path, tool, f in first))
+    if _FIELDS.get(cache_id, (None,))[0] != key:
+        field = block(axes[0][:, None, None], axes[1][None, :, None],
+                      axes[2][None, None, :]).astype(np.float32)
+        for path, tool, f in first:
+            _cut_stroke(field, origin, size, shapes[id(tool)], path, f)
+        _FIELDS[cache_id] = (key, field)
+    field = _FIELDS[cache_id][1].copy()
+    for path, tool, f in rest:
+        _cut_stroke(field, origin, size, shapes[id(tool)], path, f)
+    if not carving_rests:
+        _drop_loose(field, size)
+    if not (field < 0).any():
+        return [], []
+    vertices, quads = _surface(field, origin, size)
+    vertices = np.clip(vertices, low, high)
+    middle = vertices[quads].mean(1)
+    is_cut = block(*middle.T) < -0.3 * size
+    return ([_rhino_mesh(vertices, quads[~is_cut])] if (~is_cut).any() else [],
+            [_rhino_mesh(vertices, quads[is_cut])] if is_cut.any() else [])
+
+
 
 # =============================================================================
 # Block
@@ -413,7 +667,7 @@ def experiment(length, width, wall_height, clay_height, clay_geo=None, tools=Non
                show_path_tools=True, cut=False, show_cut=False, path_resolution=None,
                time=None, wall_color=None, floor_color=None, clay_color=None,
                cut_color=None, update=True, cache=True, ghenv=None,
-               carving_rests=False, *, doc=None, force=False):
+                carving_rests=False, volumetric=False, *, doc=None, force=False):
     """Build box or clay, cut it along the toolpaths up to ``time``, cache or
     preview everything; return (report, geometry)."""
     cache_id = mt.component_id(ghenv, "assignment04")
@@ -487,7 +741,8 @@ def experiment(length, width, wall_height, clay_height, clay_geo=None, tools=Non
     cut, show_cut = mt.flag(cut, False), mt.flag(show_cut, False)
     applied = []  # (tool num, [_Cutter]) up to ``time``
     memo = None
-    if cut or show_cut:
+    volumetric = mt.flag(volumetric, False)
+    if show_cut or (cut and not volumetric):
         between = (tm.PATH_RESOLUTION if path_resolution is None
                    else mt.integer(path_resolution, "path_resolution", 0))
         memo = _memo(cache_id, (clay_key, tolerance, between, tuple(
@@ -508,12 +763,27 @@ def experiment(length, width, wall_height, clay_height, clay_geo=None, tools=Non
             applied.append((path.tool_num, bodies))
 
     body, cut_faces = clay, []
-    if cut and clay and applied:
+    if cut and clay and active and volumetric:
+        body, cut_faces = _volume_cut(clay, active, fractions, mt.flag(carving_rests, False),
+                                      cache_id, clay_key)
+        summary += ", volumetric"
+    elif cut and clay and applied:
         complete = sum(1 for f in fractions if f >= 1)
         done = memo["clay"].get(complete)
         if done is None:
-            done = memo["clay"][complete] = _difference(
-                clay, [c for _, bodies in applied[:complete] for c in bodies], tolerance)
+            # Carve with the first tool in one cut, then cut the impacts of the
+            # other tools one by one (one big cut silently loses impacts).
+            by_tool = {}
+            for num, bodies in applied[:complete]:
+                by_tool.setdefault(num, []).extend(bodies)
+            cut_clay, ok = clay, True
+            for step, cutters in enumerate(by_tool.values()):
+                for group in ([cutters] if step == 0 else [[c] for c in cutters]):
+                    cut_clay, ok_now = _difference(cut_clay, group, tolerance)
+                    ok = ok and ok_now
+                    if not mt.flag(carving_rests, False):
+                        cut_clay = _largest_piece(cut_clay)
+            done = memo["clay"][complete] = (cut_clay, ok)
         cut_clay, ok = done
         if len(applied) > complete:  # the toolpath that is cutting now
             cut_clay, ok_now = _difference(cut_clay, applied[complete][1], tolerance)

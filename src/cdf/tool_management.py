@@ -524,3 +524,67 @@ def toolpath(tool_num, path_geo, lead_start=None, lead_end=None, tilt_start=None
     data = Toolpath(path, num, *((angles[f"{name}_start"], angles[f"{name}_end"])
                                  for name in ("lead", "tilt", "spin")))
     return [data, path]
+
+
+def _half_ellipsoid(place, direction):
+    """Half of a unit sphere on the side of ``direction`` (+Z or -Z),
+    transformed by ``place`` to half of an ellipsoid (open surface)."""
+    origin = rg.Point3d.Origin
+    arc = rg.ArcCurve(rg.Arc(rg.Plane(origin, rg.Vector3d.XAxis, direction), 1.0, 0.5 * math.pi))
+    surface = rg.RevSurface.Create(arc, rg.Line(origin, origin + rg.Vector3d.ZAxis))
+    brep = rg.Brep.CreateFromRevSurface(surface, False, False)
+    brep.MakeDeformable()
+    brep.Transform(place)
+    return brep
+
+
+def impact_tool(num, tool_geo, tcp, color=None, ghenv=None, *, doc=None):
+    """Output of the impact tool block: [Tool, ellipsoid, tcp].
+
+    ``tool_geo`` is an ellipsoid with its radii along X, Y and Z (equal
+    radii: a sphere), ``tcp`` its lowest point. The tool moves along its
+    toolpath with the tcp ahead: ``cutter`` lofts the equator and closes the
+    loft with the lower half ahead and the upper half behind.
+    """
+    from . import layer
+
+    tolerance = layer._document(doc).ModelAbsoluteTolerance
+    num = mt.integer(num, "num", 0)
+    tip = mt.point(tcp, "tcp", doc)
+    rgb, alpha = mt.color_alpha(color, "color", TOOL_COLOR)
+
+    # Centre and radii of the ellipsoid drawn with Grasshopper components.
+    bodies = mt.solids(tool_geo, "tool_geo", doc)
+    if len(bodies) != 1:
+        raise ValueError(f"tool_geo expects exactly one ellipsoid (got {len(bodies)}).")
+    box = bodies[0].GetBoundingBox(True)
+    center = box.Center
+    rx, ry, rz = 0.5 * box.Diagonal.X, 0.5 * box.Diagonal.Y, 0.5 * box.Diagonal.Z
+    if min(rx, ry, rz) <= 10 * tolerance:
+        raise ValueError("The radii of the ellipsoid are too small.")
+    mass = rg.VolumeMassProperties.Compute(bodies[0])
+    expected = 4 / 3 * math.pi * rx * ry * rz
+    if mass is None or abs(abs(mass.Volume) - expected) > 0.01 * expected:
+        raise ValueError("tool_geo must be an ellipsoid with its radii along X, Y and Z.")
+    if tip.DistanceTo(rg.Point3d(center.X, center.Y, box.Min.Z)) > 10 * tolerance:
+        mt.warn(ghenv, "tcp is not the lowest point of the ellipsoid; "
+                       "the impact depth will be wrong.")
+
+    # The same ellipsoid from two halves that meet at the equator.
+    place = (rg.Transform.Translation(rg.Vector3d(center))
+             * rg.Transform.Scale(rg.Plane.WorldXY, rx, ry, rz))
+    front = _half_ellipsoid(place, -rg.Vector3d.ZAxis)
+    back = _half_ellipsoid(place, rg.Vector3d.ZAxis)
+    message = "The ellipsoid is not a closed Brep."
+    joined = rg.Brep.JoinBreps(Array[rg.Brep]([front, back]), tolerance)
+    if joined is None or len(joined) != 1:
+        raise RuntimeError(message)
+    solid = _closed_solid(joined[0], tolerance, message)
+    equator = rg.Circle(rg.Plane.WorldXY, 1.0).ToNurbsCurve()
+    equator.Transform(place)
+
+    # The axis (+Y) only fixes how the ellipsoid is turned about the feed.
+    data = Tool(num, equator, tip, rg.Vector3d(0, ry, 0), rgb, alpha, True,
+                [equator], [solid], ([front], [back]))
+    return [data, solid, tip]
+
